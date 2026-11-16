@@ -1,0 +1,20 @@
+{
+  "name": "c-360",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Certificates 360: one inventory of certificates and keys across PKI providers and HSMs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.mjs",
+    "dev": "node --watch --env-file-if-exists=.env server/index.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check server/scheduler.mjs && node --check server/index.mjs && node --check server/model.mjs && node --check server/store.mjs && node --check server/pkix.mjs && node --check server/posture.mjs && node --check server/revocations.mjs && node --check server/renewals.mjs && node --check server/tests.mjs && node --check server/hostqueue.mjs && node --check server/csp-report.mjs && node --check server/request-guard.mjs && node --check server/entra.mjs && node --check server/secrets.mjs && node --check server/keyvault.mjs && node --check server/agents.mjs && node --check public/app.js && node --check public/troubleshooting.js && node --check public/newhire.js"
+  },
+  "dependencies": {
+    "@sectechtalk/f360-collector": "file:vendor/sectechtalk-f360-collector-0.1.0.tgz",
+    "express": "^5.1.0"
+  }
+}

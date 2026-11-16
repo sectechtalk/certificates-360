@@ -1,0 +1,76 @@
+# CI for c360, copied from Entity 360 (e360): syntax check + unit tests, PowerShell parse on Windows, secret scan.
+# Read-only: it never touches the Docker host, the HSM or a CA.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+  powershell-parse:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Parse every PowerShell script
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Filter *.ps1 | Where-Object { $_.FullName -notmatch 'node_modules' } | ForEach-Object {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            if ($errs.Count) { $bad++; Write-Host "PARSE ERROR $($_.FullName)"; $errs | ForEach-Object { Write-Host "  $($_.Message)" } }
+          }
+          if ($bad) { exit 1 }
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # The public-export scrub gate (tools/Export-C360Public.ps1, dry run on this checkout): no lab host names, private
+  # addresses, e-mail addresses, GUIDs or keys may reach the public repo. The script and its deny list stay private,
+  # so this job runs only in the private repo.
+  export-gate:
+    if: github.repository == 'sectechtalk/c-360'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scrub gate (dry run)
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/Export-C360Public.ps1 -SourceDir .
+  # A fresh clone must start with fictional data and no secrets, no HSM and no .env (compose.demo.yaml).
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the demo container
+        run: docker compose -f compose.demo.yaml up -d --build
+      - name: Check it answers with the demo data
+        run: |
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3360/api/health >/dev/null 2>&1 && break; sleep 2; done
+          curl -fsS http://127.0.0.1:3360/api/health | grep -q '"hostName":"HOST01"'
+          n=$(curl -fsS http://127.0.0.1:3360/api/inventory | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).certificates.length))')
+          echo "certificates: $n"; test "$n" -gt 5
+          curl -fsS http://127.0.0.1:3360/ | grep -q 'Certificates 360'
+      - name: Container log
+        if: always()
+        run: docker compose -f compose.demo.yaml logs --tail 50
+      - name: Stop
+        if: always()
+        run: docker compose -f compose.demo.yaml down

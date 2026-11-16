@@ -1,0 +1,59 @@
+{
+  "ct": {
+    "domains": [
+      "example.com"
+    ],
+    "includeSubdomains": true,
+    "expectedIssuers": [
+      "Let's Encrypt"
+    ]
+  },
+  "tlsscan": {
+    "targets": [
+      {
+        "cidr": "192.0.2.0/24",
+        "ports": [443, 8443, 9443, 636]
+      }
+    ],
+    "timeoutMs": 1500,
+    "throttle": 64
+  },
+  "file": {
+    "paths": [
+      {
+        "path": "/data/posh-acme",
+        "filter": "cert.cer",
+        "recurse": true,
+        "keyHint": "luna:my-partition|my-le-key",
+        "note": "Let's Encrypt certs (Posh-ACME state mounted from the Docker host)",
+        "keyHintMatch": "www\\.example\\.com"
+      }
+    ]
+  },
+  "luna": {
+    "slot": 3,
+    "partition": "my-partition"
+  },
+  "pkilab": {
+    "inventory": "/mnt/lab-inventory/inventory-latest.json"
+  },
+  "renewal": {
+    "serverUrl": "http://192.0.2.31:3360",
+    "agentScript": "\\\\fileserver\\c360\\Request-C360Renewal.ps1",
+    "hostRepo": "C:\\c360",
+    "adcs": {
+      "config": "ca01.example.test\\Example Issuing CA",
+      "template": "WebServer"
+    }
+  },
+  "tests": {
+    "openbao": {
+      "url": "http://host.docker.internal:8200",
+      "mount": "pki"
+    },
+    "adcs": {
+      "caNames": [],
+      "urls": []
+    }
+  }
+}

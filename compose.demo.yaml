@@ -1,0 +1,15 @@
+# c360 demo: the dashboard with fictional contoso.example data. No .env, no secrets, no HSM, no host folders.
+#   docker compose -f compose.demo.yaml up -d --build     then open http://localhost:3360
+#   docker compose -f compose.demo.yaml down              removes it (the demo data lives only in the container)
+# Collectors are off (nothing is read from your network). For the real setup use compose.yaml (see README).
+services:
+  c360-demo:
+    build: .
+    image: c360:local
+    container_name: c360-demo
+    ports:
+      - "127.0.0.1:3360:3360"
+    environment:
+      C360_DEMO: "1"
+      C360_HOST: HOST01
+      C360_COLLECT_MINUTES: "0"

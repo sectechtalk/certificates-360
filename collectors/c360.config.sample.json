@@ -1,0 +1,48 @@
+{
+  "inbox": "",
+  "ct": {
+    "domains": [
+      "example.com"
+    ],
+    "includeSubdomains": true,
+    "secretVault": "c360"
+  },
+  "file": {
+    "paths": [
+      {
+        "path": "C:\\Users\\me\\AppData\\Local\\Posh-ACME",
+        "filter": "cert.cer",
+        "recurse": true,
+        "keyHint": "luna:my-partition|my-le-key",
+        "note": "Let's Encrypt certs issued from Luna CSRs",
+        "keyHintMatch": "www\\.example\\.com"
+      }
+    ]
+  },
+  "luna": {
+    "clientDir": "C:\\c360\\luna-client",
+    "slot": 3,
+    "partition": "my-partition",
+    "secretVault": "c360",
+    "secretName": "luna-co-pin"
+  },
+  "pkilab": {
+    "inventory": "C:\\c360\\lab-inventory\\inventory-latest.json"
+  },
+  "windows": {
+    "stores": [
+      "Cert:\\LocalMachine\\My",
+      "Cert:\\CurrentUser\\My"
+    ]
+  },
+  "tests": {
+    "openbao": {
+      "url": "http://127.0.0.1:8200",
+      "mount": "pki"
+    },
+    "adcs": {
+      "caNames": [],
+      "urls": []
+    }
+  }
+}

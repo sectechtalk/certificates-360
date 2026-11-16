@@ -1,0 +1,3 @@
+# False positives reviewed by hand (approved by the repo owner 2026-11-15). Format: <commit>:<file>:<rule>:<line> (gitleaks fingerprint).
+# nav-sections.js: NAV_COLLAPSE_KEY holds the localStorage key name 'e360.nav.collapsed', not a credential.
+dc2f8e47618e4a00ab665990b58ff6f25e42973b:public/nav-sections.js:generic-api-key:3

@@ -1,0 +1,903 @@
+// c360 dashboard. Plain JS, no framework. Text is always inserted with textContent (no innerHTML from data).
+const state = { inv: null, hostName: 'the Docker host', tab: 'newhire', band: '', grids: {}, test: { certId: null, script: 'full', result: null, running: false, q: '' }, issuer: {} };
+const $ = id => document.getElementById(id);
+
+function el(tag, attrs = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') n.className = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined) n.append(k instanceof Node ? k : String(k));
+  return n;
+}
+const badge = (text, cls) => el('span', { class: `badge ${cls}` }, text);
+// Toggletip: a "?" button that shows a short explanation on click, tap or Enter, in place of a title="" tooltip that
+// keyboard and touch users never see (Modern Web Guidance: interest-triggered-tooltips). Declarative Popover API.
+let tipSeq = 0;
+const tip = (label, text) => { const id = `tip-${++tipSeq}`; return [el('button', { type: 'button', class: 'tip', popovertarget: id, 'aria-label': `More about ${label}` }, '?'), el('span', { id, class: 'tip-text', popover: '', role: 'tooltip' }, text)]; };
+// A control that looks like a link but acts in the page: a real <button>, so it is in the Tab order and works with Enter.
+const linkButton = (text, onclick) => el('button', { type: 'button', class: 'link-button', onclick }, text);
+const ROW_LIMIT = 500;   // thousands of lab certificates (OpenBao) would freeze the browser; search/filter narrows the rest
+function capped(all, table) {
+  if (all.length <= ROW_LIMIT) return table;
+  return el('div', {}, el('div', { class: 'empty' }, `Showing ${ROW_LIMIT} of ${all.length}, soonest expiry first. Search or filter to narrow.`), table);
+}
+const day = iso => (iso ? iso.slice(0, 10) : '');
+
+async function load() {
+  try { const h = await (await fetch('/api/health')).json(); if (h.hostName) state.hostName = h.hostName; } catch { /* keep default */ }
+  const res = await fetch('/api/inventory');
+  state.inv = await res.json();
+  try { const r = await (await fetch('/api/renewals')).json(); state.renewals = r.renewals || []; state.serverUrl = r.serverUrl; state.agentScript = r.agentScript; } catch { state.renewals = []; }
+  try { state.agents = (await (await fetch('/api/agents')).json()).agents || []; } catch { state.agents = []; }
+  $('generated').textContent = `Built ${new Date(state.inv.generatedAt).toLocaleString()}`;
+  const providers = Object.keys(state.inv.summary.byProvider || {}).sort();
+  const sel = $('source'), cur = sel.value;
+  sel.replaceChildren(el('option', { value: '' }, 'All providers'), ...providers.map(s => el('option', { value: s }, s)));
+  sel.value = providers.includes(cur) ? cur : '';
+  render();
+}
+
+function tiles() {
+  const s = state.inv.summary, issued = state.inv.certificates.filter(c => c.issued);
+  const n = st => issued.filter(c => c.status === st).length;
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  $('tiles').replaceChildren(
+    t(s.issued, 'Issued by providers'),
+    t(n('Expired'), 'Issued, expired', n('Expired') ? 'bad' : ''),
+    t(n('Expiring'), 'Issued, expiring in 30 days', n('Expiring') ? 'warn' : ''),
+    t(n('Revoked'), 'Issued, revoked', n('Revoked') ? 'bad' : ''),
+    t(s.hsmKeys, 'HSM keys', 'ok'),
+    t(s.allocated, 'Certificates installed somewhere'),
+    t(s.shared, 'Shared (2+ places)', s.shared ? 'warn' : ''));
+}
+
+const BANDS = ['Expired', '7 days', '30 days', '60 days', '90 days', 'Later'];
+const BAND_LABEL = { Expired: 'Expired, still installed or CA', '7 days': 'In 7 days', '30 days': 'In 8-30 days', '60 days': 'In 31-60 days', '90 days': 'In 61-90 days', Later: 'Later than 90 days' };
+const GRADE_CLASS = { bad: 'bad', warn: 'warn', info: 'info', ok: '' };
+function expiryTiles() {
+  const work = state.inv.summary.expiryWork || {};
+  const grade = { Expired: 'bad', '7 days': 'bad', '30 days': 'warn', '60 days': 'info', '90 days': 'info', Later: '' };
+  $('tiles').replaceChildren(...BANDS.map(b => {
+    const n = work[b] || 0;
+    const tile = el('button', { type: 'button', class: `tile ${n && grade[b] ? grade[b] : ''}${state.band === b ? ' picked' : ''}`, 'aria-pressed': String(state.band === b),
+      onclick: () => { state.band = state.band === b ? '' : b; render(); } },
+      el('div', { class: 'n' }, n), el('div', { class: 'l' }, BAND_LABEL[b]));
+    return tile;
+  }), el('div', { class: 'tile' }, el('div', { class: 'n' }, state.inv.summary.manualRenewals || 0), el('div', { class: 'l' }, 'Need a manual renewal (not ACME or Windows)')),
+  el('div', { class: 'tile' }, el('div', { class: 'n' }, state.inv.summary.expiredHistory || 0), el('div', { class: 'l' }, 'Expired, not installed anywhere (history, hidden)')));
+}
+
+function postureTiles() {
+  const p = state.inv.summary.posture || {}, g = p.byGrade || {}, ch = p.byCheck || {};
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v ?? '\u2013'), el('div', { class: 'l' }, l));
+  const pct = v => (v === null || v === undefined ? '\u2013' : `${v}%`);
+  $('tiles').replaceChildren(
+    t(p.graded, 'Certificates graded'),
+    t(g.bad || 0, 'Bad', g.bad ? 'bad' : ''),
+    t(g.warn || 0, 'Warn', g.warn ? 'warn' : ''),
+    t(pct(p.publicAutomatedPct), `Public certificates renewed automatically (${p.publicCount || 0})`, p.publicAutomatedPct === 100 ? 'ok' : p.publicCount ? 'warn' : ''),
+    t(pct(p.automatedPct), 'All certificates renewed automatically'),
+    t(pct(p.hardwareKeyPct), 'Private keys in an HSM or TPM'),
+    t(ch['Shared'] || 0, 'Shared across machines', ch['Shared'] ? 'warn' : ''),
+    t(p.quantumVulnerable || 0, 'RSA or ECC keys (post-quantum migration list)', 'info'));
+}
+
+function tlsRows() {
+  // One row per server that answered the sweep (target "ip:port"), with the certificate it presented.
+  const rows = [];
+  for (const c of state.inv.certificates) for (const o of c.observations) if (o.collector === 'tlsscan' && o.target) rows.push({ target: o.target, cert: c });
+  return rows.sort((a, b) => a.target.localeCompare(b.target, undefined, { numeric: true }));
+}
+function discoveryTiles() {
+  const s = state.inv.summary, rows = tlsRows();
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  const only = rows.filter(r => r.cert.sources.every(x => x === 'tlsscan')).length;
+  const selfSigned = rows.filter(r => r.cert.selfSigned).length;
+  const bad = rows.filter(r => r.cert.daysRemaining < 0).length;
+  $('tiles').replaceChildren(
+    t(s.shadow || 0, 'Shadow certificates (public, unaccounted for)', s.shadow ? 'warn' : 'ok'),
+    t(rows.length, 'TLS endpoints answering the sweep'),
+    t(only, 'Endpoint certificates no other collector knows', only ? 'warn' : ''),
+    t(selfSigned, 'Endpoints with a self-signed certificate', selfSigned ? 'info' : ''),
+    t(bad, 'Endpoints serving an expired certificate', bad ? 'bad' : ''));
+}
+
+function matches(text) {
+  const q = $('q').value.trim().toLowerCase();
+  return !q || text.toLowerCase().includes(q);
+}
+
+function certRows(base) {
+  const prov = $('source').value, st = $('status').value, hideCa = $('hideCa').checked, hidePlatform = $('hidePlatform').checked;
+  return base.filter(c => (!prov || c.provider === prov) && (!st || c.status === st) && !(hideCa && c.isCA) && !(hidePlatform && c.platform)
+    && matches([c.subject, c.commonName, c.issuer, ...(c.dnsNames || [])].join(' ')));
+}
+
+// ---- Grid: every column header is a dropdown with sort, a text search and a checkbox list of its values ----
+// col = { key, label, values: row => string[] (filter values), sort: row => number|string, cell: row => Node|string, num }
+const BLANK = '(blank)';
+function gridState(id) { return (state.grids[id] ||= { sort: null, filters: {}, menu: null, search: '' }); }
+function colValues(col, r) { const v = col.values(r); return (Array.isArray(v) ? v : [v]).map(x => (x === null || x === undefined || x === '' ? BLANK : String(x))); }
+function applyGrid(id, rows, cols) {
+  const g = gridState(id);
+  let out = rows.filter(r => cols.every(col => { const f = g.filters[col.key]; return !f || colValues(col, r).some(v => f.has(v)); }));
+  if (g.sort) {
+    const col = cols.find(c => c.key === g.sort.key);
+    if (col) {
+      const key = col.sort || (r => colValues(col, r).join(', ').toLowerCase());
+      out = [...out].sort((x, y) => { const a = key(x), b = key(y); return (a < b ? -1 : a > b ? 1 : 0) * g.sort.dir; });
+    }
+  }
+  return out;
+}
+function grid(id, rows, cols, onRow, empty) {
+  const g = gridState(id);
+  const shown = applyGrid(id, rows, cols), page = shown.slice(0, ROW_LIMIT);
+  const head = cols.map(col => {
+    const active = g.filters[col.key] || g.sort?.key === col.key;
+    const th = el('th', { class: active ? 'filtered' : '', ...(g.sort?.key === col.key ? { 'aria-sort': g.sort.dir > 0 ? 'ascending' : 'descending' } : {}) },
+      el('button', { type: 'button', class: 'colbtn', 'aria-haspopup': 'true', onclick: e => { e.stopPropagation(); g.menu = g.menu === col.key ? null : col.key; g.search = ''; render(); } },
+        col.label, g.sort?.key === col.key ? (g.sort.dir > 0 ? ' \u25B2' : ' \u25BC') : '', g.filters[col.key] ? ' \u29E9' : '', ' \u25BE'));
+    if (g.menu === col.key) {
+      // Fixed position so the table's scroll box can't clip it; placed under the header once it's on screen.
+      const m = colMenu(id, rows, cols, col);
+      th.append(m);
+      requestAnimationFrame(() => { const b = th.getBoundingClientRect(); m.style.top = `${b.bottom + 2}px`; m.style.left = `${Math.max(8, Math.min(b.left, innerWidth - 390))}px`; });
+    }
+    return th;
+  });
+  const table = el('table', {}, el('thead', {}, el('tr', {}, head)),
+    el('tbody', {}, page.map(r => el('tr', onRow ? { onclick: () => onRow(r) } : {}, cols.map((col, i) => {
+      const td = el('td', col.num ? { class: 'num' } : {}, col.cell ? col.cell(r) : colValues(col, r).join(', '));
+      if (onRow && i === 0) rowOpener(td);
+      return td;
+    })))));
+  const filtered = Object.keys(g.filters).length;
+  const bar = el('div', { class: 'gridbar small' }, `${shown.length} of ${rows.length} rows`, shown.length > ROW_LIMIT ? `, showing the first ${ROW_LIMIT}` : '',
+    filtered ? ' \u00B7 ' : '', filtered ? linkButton('Clear all column filters', () => { g.filters = {}; render(); }) : null);
+  return el('div', {}, bar, shown.length ? table : el('div', {}, table, el('div', { class: 'empty' }, empty || 'No rows match.')));
+}
+// The row opener (Modern Web Guidance: html, "clickable rows"): a real button in the first cell, so keyboard and screen
+// reader users can open a row. The first cell's text becomes the button; a cell that already holds a link or button keeps
+// it and gets a separate "Open details" button. A click on the button bubbles to the row's own click handler.
+function rowOpener(td) {
+  const open = el('button', { type: 'button', class: 'row-open' });
+  if (td.querySelector('a, button, input, select')) { open.classList.add('row-open-extra'); open.append(el('span', { class: 'sr-only' }, 'Open details')); td.prepend(open); return; }
+  open.append(...td.childNodes, el('span', { class: 'sr-only' }, ', open details'));
+  td.append(open);
+}
+function colMenu(id, rows, cols, col) {
+  const g = gridState(id);
+  // Values offered = values present after the OTHER columns' filters (like Excel).
+  const others = rows.filter(r => cols.every(c => c === col || !g.filters[c.key] || colValues(c, r).some(v => g.filters[c.key].has(v))));
+  const counts = new Map();
+  for (const r of others) for (const v of new Set(colValues(col, r))) counts.set(v, (counts.get(v) || 0) + 1);
+  const all = [...counts.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const cur = g.filters[col.key] || new Set(all);
+  const q = g.search.toLowerCase();
+  const visible = all.filter(v => !q || v.toLowerCase().includes(q)).slice(0, 300);
+  const set = next => { if (next.size === all.length || !all.some(v => !next.has(v))) delete g.filters[col.key]; else g.filters[col.key] = next; render(); };
+  const search = el('input', { type: 'search', placeholder: `Search ${col.label}`, value: g.search, 'aria-label': `Search ${col.label} values` });
+  search.addEventListener('input', () => { g.search = search.value; render(); const n = document.querySelector('.colmenu input[type=search]'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } });
+  const allBox = el('input', { type: 'checkbox' });
+  allBox.checked = visible.every(v => cur.has(v));
+  allBox.addEventListener('change', () => { const n = new Set(cur); visible.forEach(v => (allBox.checked ? n.add(v) : n.delete(v))); set(n); });
+  const menu = el('div', { class: 'colmenu', onclick: e => e.stopPropagation() },
+    el('div', { class: 'row' },
+      el('button', { type: 'button', onclick: () => { g.sort = { key: col.key, dir: 1 }; g.menu = null; render(); } }, col.num ? 'Sort low \u2192 high' : 'Sort A \u2192 Z'),
+      el('button', { type: 'button', onclick: () => { g.sort = { key: col.key, dir: -1 }; g.menu = null; render(); } }, col.num ? 'Sort high \u2192 low' : 'Sort Z \u2192 A')),
+    search,
+    el('label', { class: 'opt' }, allBox, q ? ' (Select all search results)' : ' (Select all)'),
+    el('div', { class: 'opts' }, visible.map(v => {
+      const box = el('input', { type: 'checkbox' });
+      box.checked = cur.has(v);
+      box.addEventListener('change', () => { const n = new Set(cur); box.checked ? n.add(v) : n.delete(v); set(n); });
+      return el('label', { class: 'opt' }, box, ` ${v} `, el('span', { class: 'small' }, `(${counts.get(v)})`));
+    }), all.length > visible.length && !q ? el('div', { class: 'small' }, `${all.length - visible.length} more: type to search`) : null),
+    el('div', { class: 'row' },
+      el('button', { type: 'button', onclick: () => { delete g.filters[col.key]; if (g.sort?.key === col.key) g.sort = null; g.menu = null; render(); } }, 'Clear'),
+      el('button', { type: 'button', onclick: () => { g.menu = null; render(); } }, 'Close')));
+  return menu;
+}
+document.addEventListener('click', () => { let changed = false; for (const g of Object.values(state.grids)) if (g.menu) { g.menu = null; changed = true; } if (changed) render(); });
+
+const statusCol = { key: 'status', label: 'Status', values: c => c.status, cell: c => badge(c.status, `s-${c.status}`) };
+const nameCol = { key: 'name', label: 'Name', values: c => c.commonName || c.subject || '(no subject)',
+  cell: c => el('span', {}, c.commonName || c.subject || '(no subject)', c.isCA ? el('span', { class: 'small' }, '  CA') : null,
+    c.dnsNames?.length > 1 ? el('div', { class: 'small' }, c.dnsNames.slice(0, 3).join(', ')) : null) };
+const providerCol = { key: 'provider', label: 'Provider', values: c => c.provider };
+
+function renderIssued() {
+  return grid('issued', certRows(state.inv.certificates.filter(c => c.issued)), [
+    statusCol,
+    { key: 'expires', label: 'Expires', values: c => day(c.notAfter), sort: c => c.notAfter || '' },
+    providerCol,
+    { key: 'issuer', label: 'Issuer', values: c => c.issuerCommonName || c.issuer },
+    nameCol,
+    { key: 'installed', label: 'Installed', values: c => (c.allocations.length ? `${c.allocations.length} place${c.allocations.length > 1 ? 's' : ''}${c.shared ? ' (shared)' : ''}` : 'not found'), sort: c => c.allocations.length,
+      cell: c => el('span', {}, c.allocations.length ? `${c.allocations.length} place${c.allocations.length > 1 ? 's' : ''}` : el('span', { class: 'small' }, 'not found'), c.shared ? ' ' : null, c.shared ? badge('shared', 's-Expiring') : null) },
+    { key: 'key', label: 'Key', values: c => c.keyProtection || 'unknown', cell: c => c.keyProtection ? badge(c.keyProtection, `p-${c.keyProtection}`) : el('span', { class: 'small' }, 'unknown') }
+  ], showCert, 'No issued certificates match.');
+}
+
+function renderExpiry() {
+  const showDone = $('showDone').checked;
+  const base = state.inv.certificates.filter(c => (showDone || (c.status !== 'Revoked' && !c.replacedBy && !c.expiredHistory)) && (!state.band || c.expiryBand === state.band));
+  const byId = new Map(state.inv.certificates.map(c => [c.id, c]));
+  return el('div', {},
+    el('p', { class: 'small pad' }, 'Every certificate c360 has seen, from every collector, soonest expiry first. Red: expired or expires within 7 days. Amber: within 30 days. Purple: within 90 days. Windows device certificates renew themselves and are hidden. Also hidden unless you tick "Show history": revoked certificates, ones a newer certificate already replaces, and expired certificates no collector finds installed anywhere (old records; nothing breaks). Expired and still installed, or an expired CA, always shows. Click a tile to show one band.'),
+    grid('expiry', certRows(base), [
+      { key: 'band', label: 'Expires', values: c => (c.replacedBy ? 'Replaced' : c.status === 'Revoked' ? 'Revoked' : c.expiredHistory ? 'Expired, not installed' : BAND_LABEL[c.expiryBand]), sort: c => c.daysRemaining ?? 1e9,
+        cell: c => c.replacedBy ? badge('Replaced', 's-Valid') : c.status === 'Revoked' ? badge('Revoked', 's-Revoked') : c.expiredHistory ? badge('Expired, not installed', 'g-ok') : badge(BAND_LABEL[c.expiryBand], `g-${c.expiryGrade}`) },
+      { key: 'days', label: 'Days', values: c => c.daysRemaining, sort: c => c.daysRemaining ?? -1e9, num: true },
+      { key: 'date', label: 'Date', values: c => day(c.notAfter), sort: c => c.notAfter || '' },
+      nameCol,
+      { key: 'provider', label: 'Provider / issuer', values: c => c.provider || c.issuerCommonName || c.issuer },
+      { key: 'renewal', label: 'Renewal', values: c => c.renewal, cell: c => c.renewal === 'Manual' ? badge('Manual', 's-Expiring') : el('span', { class: 'small' }, c.renewal) },
+      { key: 'key', label: 'Key', values: c => c.keyProtection || 'unknown', cell: c => c.keyProtection ? badge(c.keyProtection, `p-${c.keyProtection}`) : el('span', { class: 'small' }, 'unknown') },
+      { key: 'computer', label: 'Installed on', values: c => (c.allocations.length ? [...new Set(c.allocations.map(a => a.host))] : ['not found']),
+        cell: c => c.allocations.length ? el('span', {}, [...new Set(c.allocations.map(a => a.host))].join(', '), c.shared ? ' ' : null, c.shared ? badge('shared', 's-Expiring') : null) : el('span', { class: 'small' }, 'not found') },
+      { key: 'seen', label: 'Seen by', values: c => c.sources, cell: c => el('span', { class: 'small' }, c.sources.join(', ')) },
+      { key: 'replaced', label: 'Replaced by', values: c => (c.replacedBy ? `expires ${day(byId.get(c.replacedBy)?.notAfter)}` : ''), cell: c => c.replacedBy
+        ? linkButton(`newer, expires ${day(byId.get(c.replacedBy)?.notAfter)}`, e => { e.stopPropagation(); showCert(byId.get(c.replacedBy)); }) : '' }
+    ], showCert, state.band ? `No certificates in the band "${BAND_LABEL[state.band]}".` : 'No certificates match.'));
+}
+
+const GRADE_ORDER = { bad: 0, warn: 1, info: 2, ok: 3 };
+function renderPosture() {
+  const p = state.inv.summary.posture || {};
+  const graded = state.inv.certificates.filter(c => c.posture);
+  const life = c => (c.notBefore ? Math.round((Date.parse(c.notAfter) - Date.parse(c.notBefore)) / 86400000) : null);
+  const isPub = c => c.provider === "Let's Encrypt" || (c.sources || []).includes('ct');
+  return el('div', {},
+    el('p', { class: 'small pad' }, `One grade per certificate, the worst of its checks: expiry, key size, SHA-1 signature, private key in software or exportable, one certificate shared across machines, lifetime, and 47-day readiness. Public TLS certificates may live at most ${p.publicMaxDaysNow ?? 200} days today, 100 days from 2027-03-15 and 47 days from 2029-03-15 (CA/Browser Forum ballot SC-081), so every public certificate renewed by hand is flagged. Windows device certificates and history rows (revoked, replaced, expired and installed nowhere) are not graded. RSA and ECC keys are all on the post-quantum migration list; that count is information, not a fault.`),
+    grid('posture', certRows(graded), [
+      { key: 'grade', label: 'Grade', values: c => c.posture.grade, sort: c => GRADE_ORDER[c.posture.grade], cell: c => badge(c.posture.grade.toUpperCase(), `g-${c.posture.grade}`) },
+      nameCol,
+      { key: 'provider', label: 'Provider / issuer', values: c => c.provider || c.issuerCommonName || c.issuer },
+      { key: 'findings', label: 'Findings', values: c => (c.posture.findings.length ? c.posture.findings.map(f => f.check) : ['none']), sort: c => c.posture.findings.length,
+        cell: c => c.posture.findings.length ? el('div', { class: 'small' }, c.posture.findings.map(f => el('div', {}, badge(f.check, `g-${f.sev}`), ` ${f.detail}`))) : el('span', { class: 'small' }, 'none') },
+      { key: 'alg', label: 'Key', values: c => c.keyAlgorithm },
+      { key: 'prot', label: 'Protection', values: c => c.keyProtection || 'unknown', cell: c => c.keyProtection ? badge(c.keyProtection, `p-${c.keyProtection}`) : el('span', { class: 'small' }, 'unknown') },
+      { key: 'life', label: 'Lifetime (days)', values: c => life(c), sort: c => life(c) ?? -1, num: true },
+      { key: 'renewal', label: 'Renewal', values: c => c.renewal },
+      { key: 'public', label: 'Public', values: c => (isPub(c) ? 'yes' : 'no') }
+    ], showCert, 'No graded certificates match.'));
+}
+
+// How discovery works, from the live container config (/api/inventory -> discovery), so the text names what it really looks at.
+function discoveryHowTo() {
+  const d = state.inv.discovery || { domains: [], expectedIssuers: [], targets: [], includeSubdomains: true, timeoutMs: 1500, throttle: 64, collectMinutes: null };
+  const every = d.collectMinutes ? (d.collectMinutes === 60 ? 'every hour' : `every ${d.collectMinutes} minutes`) : 'when a collection runs (the container schedule is off: C360_COLLECT_MINUTES)';
+  const list = a => (a.length ? a.join(', ') : 'none set');
+  const ports = [...new Set(d.targets.flatMap(t => t.ports))].sort((a, b) => a - b);
+  const ct = state.inv.collectors.find(c => c.collector === 'ct');
+  return el('div', { class: 'pad howto' },
+    el('h2', {}, 'How discovery works'),
+    el('p', {}, `Discovery looks for certificates nobody told c360 about, two ways, both run by the c360 container on ${state.hostName} ${every}, both read-only. `,
+      el('strong', {}, 'Certificate Transparency (CT) logs: '),
+      `every publicly trusted CA must publish each certificate it issues to public CT logs before browsers accept it, so the logs are a complete list of public certificates for a domain no matter who requested them. The ct collector asks Cert Spotter (api.certspotter.com, free tier, no account) for every certificate issued for ${list(d.domains)}${d.domains.length && d.includeSubdomains ? ' and all subdomains' : ''}, pages through all of them, and keeps each certificate with its public key hash.`),
+    el('p', {}, el('strong', {}, 'Shadow certificates: '),
+      `c360 then matches each one against everything the other collectors found, by certificate fingerprint and by public key (SPKI SHA-256), the same link it uses to tie a certificate to the HSM or TPM key that holds its private half. A live, unrevoked, non-CA certificate from the logs becomes a shadow certificate when no collector finds it installed anywhere and no key collector holds its key, or when a CA other than your expected public CAs (${list(d.expectedIssuers)}) issued it. Either someone got a certificate outside your process, or it lives somewhere c360 has no collector for yet.`),
+    el('p', {}, el('strong', {}, 'TLS sweep of your networks: '),
+      `CT only sees public certificates. For internal ones, the tlsscan collector connects to every address in ${list(d.targets.map(t => t.target))} on port${ports.length === 1 ? '' : 's'} ${list(ports)} (${d.timeoutMs} ms timeout per address, ${d.throttle ?? 64} at a time), completes a TLS handshake and records the certificate the server presents. It sends a TLS hello and nothing else: no HTTP request, no login, and it accepts any certificate only to read it. `,
+      'Each certificate found is filed under the server that presented it (the Allocations page counts it as installed there) and merged with the same certificate seen by other collectors. "Only this sweep" below means no other collector knows that certificate: usually a self-signed appliance certificate, or a server whose certificate store c360 does not read yet. The sweep sees only the server (leaf) certificate, not the intermediates the server sends.'),
+    el('p', { class: 'small' }, `Last CT lookup: ${ct ? `${new Date(ct.collectedAt).toLocaleString()}${ct.errors.length ? ` (errors: ${ct.errors.join(' | ')})` : ''}` : 'not run yet'}. Settings: ct and tlsscan in the container config (config/c360.container.json). Each run replaces the previous result, so a certificate that disappears from a server drops off on the next sweep.`));
+}
+function renderDiscovery() {
+  const shadow = state.inv.certificates.filter(c => c.shadow?.length && matches([c.subject, c.commonName, c.issuer, ...(c.dnsNames || [])].join(' ')));
+  const tls = tlsRows().filter(r => matches([r.target, r.cert.subject, r.cert.commonName, r.cert.issuer, ...(r.cert.dnsNames || [])].join(' ')));
+  const scanned = state.inv.collectors.find(c => c.collector === 'tlsscan');
+  return el('div', {},
+    discoveryHowTo(),
+    el('h2', { class: 'pad' }, 'Shadow certificates'),
+    el('p', { class: 'small pad' }, 'Live public certificates for your domains (from the CT logs) that c360 cannot account for: no collector finds them installed and no key collector holds their private key, or a CA you do not use issued them (expected CAs: ct.expectedIssuers in the container config). Each one is either a certificate someone got outside your process, or a place c360 has no collector for yet.'),
+    grid('shadow', shadow, [
+      nameCol,
+      { key: 'dns', label: 'DNS names', values: c => c.dnsNames || [], cell: c => el('span', { class: 'small' }, (c.dnsNames || []).slice(0, 4).join(', ')) },
+      { key: 'issuer', label: 'Issuer', values: c => c.issuerCommonName || c.issuer },
+      { key: 'issued', label: 'Issued', values: c => day(c.notBefore), sort: c => c.notBefore || '' },
+      { key: 'expires', label: 'Expires', values: c => day(c.notAfter), sort: c => c.notAfter || '' },
+      { key: 'why', label: 'Why it is flagged', values: c => c.shadow, cell: c => el('div', { class: 'small' }, c.shadow.map(r => el('div', {}, r))) }
+    ], showCert, 'No shadow certificates. Every live public certificate for your domains is installed somewhere c360 looks, or its key is known.'),
+    el('h2', { class: 'pad' }, 'TLS endpoints'),
+    el('p', { class: 'small pad' }, scanned
+      ? `The certificate each server presented to the TLS sweep from ${scanned.host} (last run ${new Date(scanned.collectedAt).toLocaleString()}). Handshake only: no request is sent and nothing is logged in to. Targets and ports: tlsscan in the container config.`
+      : 'The TLS sweep has not run yet. Add tlsscan.targets (CIDR or host, and ports) to the container config; the container runs it every hour.'),
+    grid('tls', tls, [
+      { key: 'target', label: 'Server', values: r => r.target, sort: r => r.target.replace(/\d+/g, n => n.padStart(5, '0')) },
+      { key: 'name', label: 'Certificate', values: r => r.cert.commonName || r.cert.subject || '(no subject)' },
+      { key: 'issuer', label: 'Issuer', values: r => (r.cert.selfSigned ? 'self-signed' : r.cert.issuerCommonName || r.cert.issuer) },
+      { key: 'status', label: 'Status', values: r => r.cert.status, cell: r => badge(r.cert.status, `s-${r.cert.status}`) },
+      { key: 'days', label: 'Days', values: r => r.cert.daysRemaining, sort: r => r.cert.daysRemaining ?? -1e9, num: true },
+      { key: 'known', label: 'Also seen by', values: r => { const o = r.cert.sources.filter(x => x !== 'tlsscan'); return o.length ? o : ['only this sweep']; },
+        cell: r => { const o = r.cert.sources.filter(x => x !== 'tlsscan'); return o.length ? el('span', { class: 'small' }, o.join(', ')) : badge('only this sweep', 's-Expiring'); } },
+      { key: 'servers', label: 'Servers with this certificate', values: r => r.cert.allocations.filter(a => a.collector === 'tlsscan').length, num: true,
+        sort: r => r.cert.allocations.filter(a => a.collector === 'tlsscan').length }
+    ], r => showCert(r.cert), 'No TLS endpoints match.'));
+}
+
+function renderAllocations() {
+  const shared = $('sharedOnly').checked;
+  return grid('allocations', certRows(state.inv.certificates.filter(c => c.allocations.length && (!shared || c.shared))), [
+    nameCol, statusCol, providerCol,
+    { key: 'places', label: 'Places', values: c => c.allocations.length, sort: c => c.allocations.length, num: true,
+      cell: c => el('span', {}, c.allocations.length, c.shared ? ' ' : null, c.shared ? badge('shared', 's-Expiring') : null) },
+    { key: 'computer', label: 'Computer', values: c => [...new Set(c.allocations.map(a => a.host))] },
+    { key: 'where', label: 'Where', values: c => c.allocations.map(a => `${a.collector} \u00B7 ${a.location || ''}`),
+      cell: c => el('div', { class: 'small' }, c.allocations.map(a => el('div', {}, `${a.host} \u00B7 ${a.collector} \u00B7 ${a.location || ''}`))) }
+  ], showCert, 'No installed certificates match. Allocation data comes from the windows, file, endpoint, kubernetes, azure and luna collectors.');
+}
+
+function renderHsm() {
+  const all = state.inv.keys.filter(k => k.protection === 'hsm');
+  const stores = [...new Set(all.map(k => k.store || 'unknown'))].sort();
+  const sel = $('hsmStore'), cur = sel.value;
+  sel.replaceChildren(el('option', { value: '' }, `All HSMs (${stores.length})`), ...stores.map(s => el('option', { value: s }, s)));
+  sel.value = stores.includes(cur) ? cur : '';
+  const keys = all.filter(k => (!sel.value || (k.store || 'unknown') === sel.value) && matches([k.label, k.store, k.algorithm].join(' ')));
+  if (!all.length) return el('div', { class: 'empty' }, `No HSM keys found. Run the luna collector on ${state.hostName}.`);
+  const certsOf = k => state.inv.certificates.filter(c => k.certificateIds.includes(c.id));
+  // The key is always in the HSM on this page. The certificate is a separate object: it may also be stored on the
+  // partition (seen by the luna collector) or live only outside it (a file, a Windows store, CT logs).
+  const certWhere = c => c.observations.some(o => o.collector === 'luna') ? 'in HSM'
+    : `outside HSM: ${[...new Set(c.observations.map(o => o.collector).filter(x => x !== 'luna'))].join(', ')}`;
+  return grid('hsm', keys, [
+    { key: 'key', label: 'Key', values: k => k.label || k.id },
+    { key: 'hsm', label: 'HSM', values: k => k.store, cell: k => el('span', { class: 'small' }, k.store || '') },
+    { key: 'alg', label: 'Algorithm', values: k => k.algorithm },
+    { key: 'exp', label: 'Exportable', values: k => (k.extractable === null ? '?' : k.extractable ? 'yes' : 'no') },
+    { key: 'certs', label: 'Certificates for this key', values: k => certsOf(k).map(c => c.commonName || c.subject), sort: k => certsOf(k).length,
+      cell: k => certsOf(k).length ? el('div', {}, certsOf(k).map(c => el('div', {}, badge(c.status, `s-${c.status}`), ` ${c.commonName || c.subject} \u00B7 ${c.provider || c.issuerCommonName || ''} \u00B7 ${day(c.notAfter)}`))) : el('span', { class: 'small' }, 'none') },
+    { key: 'stored', label: 'Certificate stored', values: k => certsOf(k).map(certWhere),
+      cell: k => el('div', { class: 'small' }, certsOf(k).map(c => el('div', {}, certWhere(c)))) }
+  ], showKey, 'No HSM keys match.');
+}
+
+const STAGE_CLASS = { 'Not in inventory': 'g-info', 'Waiting for revocation': 'g-warn', 'Revoked at CA': 'g-info', Proven: 'g-ok' };
+function revocationTiles() {
+  const by = state.inv.summary.revocations || {}, sn = state.inv.collectors.find(c => c.collector === 'servicenow');
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  $('tiles').replaceChildren(
+    t(sn ? sn.requests ?? 0 : '\u2013', sn ? 'ServiceNow revocation requests' : 'ServiceNow not read yet'),
+    t(by['Waiting for revocation'] || 0, 'Waiting for the CA to revoke', by['Waiting for revocation'] ? 'warn' : ''),
+    t(by['Revoked at CA'] || 0, 'Revoked at the CA, proof not run yet', by['Revoked at CA'] ? 'info' : ''),
+    t(by.Proven || 0, 'Proven revoked', by.Proven ? 'ok' : ''),
+    t(by['Not in inventory'] || 0, 'Serial not found in c360', by['Not in inventory'] ? 'info' : ''),
+    t((state.inv.revocations || []).filter(r => r.blastRadius?.shared || r.blastRadius?.computers.length).length, 'Requests for a certificate still installed somewhere', 'warn'));
+}
+async function prove(r, btn) {
+  btn.disabled = true; btn.textContent = 'Checking CRL and OCSP...';
+  try {
+    const res = await fetch(`/api/revocations/${r.sysId}/prove`, { method: 'POST', headers: { 'X-C360-Request': '1' } });
+    const j = await res.json();
+    if (!res.ok) { btn.textContent = j.error || `HTTP ${res.status}`; return; }
+    await load();
+  } catch (e) { btn.textContent = `Failed: ${e.message}`; }
+}
+function renderRevocations() {
+  const rows = (state.inv.revocations || []).filter(r => matches([r.number, r.serialNumber, r.ca, r.shortDescription, r.certificate?.name].join(' ')));
+  const sn = state.inv.collectors.find(c => c.collector === 'servicenow');
+  const byId = new Map(state.inv.certificates.map(c => [c.id, c]));
+  return el('div', {},
+    el('p', { class: 'small pad' }, `"Certificate Revocation" requests from ServiceNow${sn ? ` (read by ${sn.host}, ${new Date(sn.collectedAt).toLocaleString()})` : ''}, each matched to its certificate by serial number. Before the CA acts, the row shows the blast radius: where the certificate is installed, whether it is shared, and other live certificates on the same private key. After the CA revokes it, the CA record shows Revoked; for certificates c360 holds in full, "Prove" downloads the CRL and asks the OCSP responder. c360 is read-only: it never revokes anything and never writes to ServiceNow. "Copy evidence" gives you text to paste into the ticket.`),
+    sn ? null : el('div', { class: 'empty' }, `No ServiceNow data yet. The scheduled task "c360 windows collector" on ${state.hostName} reads it hourly with the 'servicenow' login from that PC's SecretManagement vault.`),
+    sn?.errors.length ? el('div', { class: 'empty' }, `ServiceNow collector problem: ${sn.errors.join(' | ')}`) : null,
+    grid('revocations', rows, [
+      { key: 'ticket', label: 'Ticket', values: r => r.number || r.sysId, cell: r => r.link ? el('a', { href: r.link, target: '_blank', rel: 'noopener', onclick: e => e.stopPropagation() }, r.number || 'open') : (r.number || '') },
+      { key: 'opened', label: 'Opened', values: r => day(r.openedAt), sort: r => r.openedAt || '' },
+      { key: 'stage', label: 'Stage', values: r => r.stage, sort: r => ['Waiting for revocation', 'Revoked at CA', 'Not in inventory', 'Proven'].indexOf(r.stage), cell: r => el('span', {}, badge(r.stage, STAGE_CLASS[r.stage]), r.ambiguous ? el('div', { class: 'small' }, 'serial matches 2+ certificates') : null) },
+      { key: 'serial', label: 'Serial', values: r => r.serialNumber, cell: r => el('span', { class: 'small' }, r.serialNumber) },
+      { key: 'ca', label: 'CA', values: r => r.ca },
+      { key: 'reason', label: 'Reason', values: r => r.reasonCode },
+      { key: 'cert', label: 'Certificate', values: r => r.certificate?.name || 'not found', cell: r => r.certificate ? el('span', {}, r.certificate.name, el('div', { class: 'small' }, `${r.certificate.issuer || ''} \u00B7 expires ${day(r.certificate.expires)}`)) : el('span', { class: 'small' }, 'not found') },
+      { key: 'blast', label: 'Installed on', values: r => (r.blastRadius?.computers.length ? r.blastRadius.computers : ['nowhere c360 looks']),
+        cell: r => !r.blastRadius ? '' : el('div', { class: 'small' }, r.blastRadius.computers.length ? r.blastRadius.computers.join(', ') : 'nowhere c360 looks', r.blastRadius.shared ? el('div', {}, badge('shared', 's-Expiring')) : null,
+          r.blastRadius.otherCertificatesOnSameKey.length ? el('div', {}, `same key: ${r.blastRadius.otherCertificatesOnSameKey.map(o => o.name).join(', ')}`) : null) },
+      { key: 'proof', label: 'Proof', values: r => r.proofBasis || 'n/a', cell: r => el('div', { class: 'small' }, r.proofBasis || '',
+          r.proof ? el('div', {}, `CRL: ${r.proof.crlListed ? 'listed' : 'not listed'} \u00B7 OCSP: ${r.proof.ocspRevoked ? 'revoked' : r.proof.ocspStatus || 'no answer'} \u00B7 ${new Date(r.proof.ranAt).toLocaleString()}`) : null,
+          r.certificate?.hasDer && r.stage !== 'Not in inventory' ? el('div', {}, el('button', { type: 'button', onclick: e => { e.stopPropagation(); prove(r, e.target); } }, r.proof ? 'Prove again' : 'Prove (CRL + OCSP)')) : null) },
+      { key: 'evidence', label: 'Evidence', values: r => (r.evidence ? 'yes' : 'no'), cell: r => r.evidence ? el('span', { onclick: e => e.stopPropagation() }, copyButton(r.evidence)) : '' }
+    ], r => { const c = byId.get(r.certificateId); if (c) showCert(c); }, 'No revocation requests match.'));
+}
+
+// ---- Renewals: CSR relay to a target computer (key made in its TPM; c360 never makes keys or contacts a CA) ----
+const serverUrl = () => state.serverUrl || location.origin;
+// Where the target computer finds Request-C360Renewal.ps1: renewal.agentScript in the container config (for example a
+// shared folder every computer sees); default: a copy next to the shell (copy tools\\Request-C360Renewal.ps1 there).
+const agentScript = () => `"${state.agentScript || '.\\Request-C360Renewal.ps1'}"`;
+const targetCommand = (id, token) => `powershell -ExecutionPolicy Bypass -File ${agentScript()} -Server ${serverUrl()} -Id ${id} -Token ${token}`;
+const agentInstallCommand = () => `powershell -ExecutionPolicy Bypass -File ${agentScript()} -Install -Server ${serverUrl()}`;
+const agentFor = target => (state.agents || []).find(a => a.computer === String(target || '').toUpperCase());
+const cmdBox = (label, cmd) => el('div', { class: 'cmd' }, el('div', { class: 'lbl' }, el('span', {}, label), copyButton(cmd)), el('pre', {}, cmd));
+// What moves a renewal on its computer: the trusted agent (scheduled task) and Defender Live Response to run it now.
+function agentNext(r) {
+  const a = agentFor(r.target);
+  if (r.keyStore === 'user') return el('div', { class: 'small' }, 'User-store renewals run in the person\'s own session, so the agent skips them: run the command shown when it was created.');
+  if (!a) return el('div', { class: 'small' }, `No renewal agent on ${r.target} yet. Install it through Defender (on the Docker host) or by hand on ${r.target} (elevated), then press Trust below:`,
+    cmdBox('Defender Live Response', r.defender.install), cmdBox(`${r.target}, by hand`, agentInstallCommand()));
+  if (a.status !== 'Trusted') return el('div', { class: 'small' }, `The agent on ${r.target} is waiting for you to press Trust under Renewal agents below.`);
+  return el('div', { class: 'small' }, `The agent on ${r.target} picks this up within 10 minutes (last seen ${a.lastSeen ? new Date(a.lastSeen).toLocaleString() : 'never'}). To run it now, through Defender Live Response, on the Docker host:`, cmdBox('Run now', r.defender.runNow));
+}
+const lastDispatch = r => { const d = (r.dispatch || []).at(-1); return d ? el('div', { class: 'small' }, `Last push: ${d.via} ${d.status} ${new Date(d.at).toLocaleString()}${d.detail ? ` \u00B7 ${d.detail}` : ''}`) : null; };
+async function agentAction(computer, verb) {
+  await fetch(`/api/agents/${encodeURIComponent(computer)}/${verb}`, { method: 'POST', headers: { 'X-C360-Request': '1' } });
+  try { state.agents = (await (await fetch('/api/agents')).json()).agents || []; } catch { /* keep */ }
+  render();
+}
+function renderAgents() {
+  const rows = state.agents || [];
+  return el('div', {}, el('h3', { class: 'pad' }, 'Renewal agents'),
+    el('p', { class: 'small pad' }, 'A scheduled task on each computer (Request-C360Renewal.ps1 -Install) asks c360 every 10 minutes for renewals meant for it, makes the TPM key, sends the CSR, installs the issued certificate and reports back. A new or reinstalled agent opens nothing until you press Trust, and a trusted agent can only act on renewals for its own computer. Install it by hand on the computer or through Defender Live Response:'),
+    cmdBox('On the computer, elevated', agentInstallCommand()),
+    grid('agents', rows, [
+      { key: 'computer', label: 'Computer', values: a => a.computer },
+      { key: 'status', label: 'Status', values: a => a.status, cell: a => badge(a.status, a.status === 'Trusted' ? 'g-ok' : 'g-warn') },
+      { key: 'seen', label: 'Last seen', values: a => day(a.lastSeen), sort: a => a.lastSeen || '', cell: a => el('span', { class: 'small' }, a.lastSeen ? new Date(a.lastSeen).toLocaleString() : '') },
+      { key: 'registered', label: 'Registered', values: a => day(a.registeredAt), sort: a => a.registeredAt || '', cell: a => el('span', { class: 'small' }, `${new Date(a.registeredAt).toLocaleString()}${a.replacedKey ? ' (new key: reinstalled?)' : ''}${a.version ? ` \u00B7 v${a.version}` : ''}`) },
+      { key: 'act', label: 'Action', values: a => a.status, cell: a => el('div', {},
+          a.status === 'Trusted' ? null : el('button', { type: 'button', onclick: e => { e.stopPropagation(); agentAction(a.computer, 'trust'); } }, 'Trust'), ' ',
+          el('button', { type: 'button', onclick: e => { e.stopPropagation(); agentAction(a.computer, 'remove'); } }, 'Remove'),
+          ...tip('Trust or remove', 'Trust only an agent you just installed yourself on that computer. Remove stops its key at once; reinstalling registers a new one.')) }
+    ], () => {}, 'No renewal agents yet.'));
+}
+function renewForm(c) {
+  const hosts = [...new Set(c.allocations.map(a => a.host).filter(h => /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(h || '')))];   // computer names, not IPs
+  const input = el('input', { type: 'text', value: hosts[0] || '', placeholder: 'computer name', 'aria-label': 'Target computer', size: '16' });
+  const store = el('select', { 'aria-label': 'Key store' }, el('option', { value: 'machine' }, 'machine store'), el('option', { value: 'user' }, 'user store'));
+  const out = el('div', {});
+  const btn = el('button', { type: 'button', onclick: async () => {
+    btn.disabled = true; out.replaceChildren('Creating...');
+    try {
+      const res = await fetch('/api/renewals', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-C360-Request': '1' }, body: JSON.stringify({ certificateId: c.id, target: input.value.trim(), keyStore: store.value }) });
+      const j = await res.json();
+      if (!res.ok) { out.replaceChildren(j.error || `HTTP ${res.status}`); btn.disabled = false; return; }
+      const cmd = targetCommand(j.renewal.id, j.token);
+      out.replaceChildren(agentNext(j.renewal),
+        el('p', { class: 'small' }, `Or by hand: renewal ${j.renewal.id}, run this on ${j.renewal.target}${store.value === 'machine' ? ' in an elevated PowerShell window' : ''}. The token is shown only now; it works only for this renewal.`),
+        cmdBox(j.renewal.target, cmd));
+      const r = await (await fetch('/api/renewals')).json(); state.renewals = r.renewals || [];
+    } catch (e) { out.replaceChildren(`Failed: ${e.message}`); btn.disabled = false; }
+  } }, 'Renew');
+  return el('div', { class: 'renew' }, el('h3', {}, 'Renew to a computer'),
+    el('p', { class: 'small' }, 'The target computer makes a new private key in its own TPM and sends c360 a CSR; you submit the CSR to the CA; the computer installs the result. c360 never sees a private key.'),
+    el('div', {}, input, ' ', store, ' ', btn), out);
+}
+const RENEW_CLASS = { 'Waiting for CSR': 'g-info', 'Waiting for issuance': 'g-warn', Issued: 'g-info', Installed: 'g-ok', Cancelled: 's-Revoked' };
+function renewalTiles() {
+  const rs = state.renewals || [], n = s => rs.filter(r => r.stage === s).length;
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  $('tiles').replaceChildren(t(rs.length, 'Renewals'), t(n('Waiting for CSR'), 'Waiting for the computer to send its CSR', n('Waiting for CSR') ? 'info' : ''),
+    t(n('Waiting for issuance'), 'Waiting for you to submit the CSR to the CA', n('Waiting for issuance') ? 'warn' : ''),
+    t(n('Issued'), 'Issued, waiting for the computer to install it', n('Issued') ? 'info' : ''), t(n('Installed'), 'Installed (loop closed)', n('Installed') ? 'ok' : ''));
+}
+function renderRenewals() {
+  const rows = (state.renewals || []).filter(r => matches([r.id, r.target, r.renews.commonName, r.stage].join(' ')));
+  const byId = new Map(state.inv.certificates.map(c => [c.id, c]));
+  const next = r => r.stage === 'Waiting for CSR' ? el('div', {}, agentNext(r), el('div', { class: 'small' }, `Or run the command shown when it was created on ${r.target}.`))
+    : r.stage === 'Waiting for issuance' ? el('div', { class: 'small' }, `Submit the CSR to the CA, on ${state.hostName} (pick one):`, ...r.submit.map(s => el('div', { class: 'cmd' }, el('div', { class: 'lbl' }, el('span', {}, s.provider + (s.ready ? '' : ' (set renewal.adcs in the container config first)')), copyButton(s.cmd)), el('pre', {}, s.cmd))))
+    : r.stage === 'Issued' ? el('div', {}, el('div', { class: 'small' }, `Issued (expires ${day(r.issued.notAfter)}).`), agentNext(r))
+    : r.stage === 'Cancelled' ? el('span', { class: 'small' }, `Cancelled ${new Date(r.cancelled.at).toLocaleString()}; its token no longer works.`)
+    : el('span', { class: 'small' }, `Installed ${new Date(r.installed.at).toLocaleString()} in ${r.installed.store}, key: ${r.installed.provider}${r.installed.hasPrivateKey ? '' : ' (no private key reported!)'}`);
+  return el('div', {},
+    el('p', { class: 'small pad' }, 'Closed-loop renewal. Press Renew on any certificate (open it from Expiry or Issued). The target computer makes a new key in its TPM and sends the CSR here (its renewal agent does this by itself, or Defender Live Response runs it now); you submit the CSR to the CA with the command shown; the computer installs the certificate and reports back. c360 then shows the new certificate on that computer, with its TPM key, and the old one as Replaced. c360 never makes or sees a private key and never contacts a CA by itself.'),
+    grid('renewals', rows, [
+      { key: 'created', label: 'Created', values: r => day(r.createdAt), sort: r => r.createdAt },
+      { key: 'stage', label: 'Stage', values: r => r.stage, sort: r => RENEWAL_ORDER.indexOf(r.stage), cell: r => el('span', {}, badge(r.stage, RENEW_CLASS[r.stage]), r.problem ? el('div', { class: 'small' }, r.problem) : null) },
+      { key: 'name', label: 'Certificate', values: r => r.renews.commonName || r.renews.subject, cell: r => el('span', {}, r.renews.commonName || r.renews.subject, el('div', { class: 'small' }, `old: ${r.renews.issuer || ''} \u00B7 expires ${day(r.renews.notAfter)}`)) },
+      { key: 'target', label: 'Computer', values: r => r.target },
+      { key: 'key', label: 'New key', values: r => r.csr?.keyAlgorithm || '', cell: r => el('span', { class: 'small' }, r.csr ? `${r.csr.keyAlgorithm}, TPM, ${r.keyStore} store` : `${r.keyStore} store`) },
+      { key: 'next', label: 'Next step', values: r => r.stage, cell: r => el('div', {}, next(r), lastDispatch(r),
+          ['Installed', 'Cancelled'].includes(r.stage) ? null : el('div', {}, el('button', { type: 'button', onclick: async e => {
+            e.stopPropagation(); e.currentTarget.disabled = true;
+            await fetch(`/api/renewals/${r.id}/cancel`, { method: 'POST', headers: { 'X-C360-Request': '1' } });
+            const j = await (await fetch('/api/renewals')).json(); state.renewals = j.renewals || []; render();
+          } }, 'Cancel renewal'), ...tip('Cancel renewal', 'Stops this renewal; its token stops working.'))) }
+    ], r => { const c = byId.get(r.renews.certificateId); if (c) showCert(c); }, 'No renewals yet. Open a certificate and press Renew.'),
+    renderAgents());
+}
+// ---- Secrets: every secret c360 can see, by name and location, with how to rotate it (never a value) ----
+// Sources: secrets (host vaults + secret files), keyvault (Azure Key Vault names), entra (Entra app credentials).
+const SECRET_STATUS = { expired: ['Expired', 's-Expired'], expiring: ['Expiring', 's-Expiring'], ok: ['Valid', 's-Valid'], unknown: ['No expiry date', ''] };
+const secretBadge = r => badge(SECRET_STATUS[r.status][0], SECRET_STATUS[r.status][1]);
+const ageText = r => (r.ageDays === null || r.ageDays === undefined ? 'not recorded' : `${day(r.updatedAt || r.createdAt)} (${r.ageDays} days ago)`);
+function secretsTiles() {
+  const s = state.inv.summary.secrets || { total: 0, expired: 0, expiring: 0, ok: 0, unknown: 0, stale: 0, places: 0, byKind: {} };
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  const k = s.byKind || {};
+  $('tiles').replaceChildren(
+    t(s.total, 'Secrets found'),
+    t(s.expired, 'Expired', s.expired ? 'bad' : ''),
+    t(s.expiring, 'Expiring in 30 days', s.expiring ? 'warn' : ''),
+    t(s.unknown, 'No expiry date (rotate by age)', ''),
+    t(s.stale, 'Not changed in a year or more', s.stale ? 'warn' : ''),
+    t((k['vault-secret'] || 0) + (k['secret-file'] || 0), 'On computers (vaults, files)'),
+    t((k['keyvault-secret'] || 0) + (k['keyvault-key'] || 0) + (k['keyvault-certificate'] || 0), 'In Azure Key Vault'),
+    t((k['app-client-secret'] || 0) + (k['app-certificate'] || 0) + (k['saml-signing-certificate'] || 0), 'Entra app credentials'));
+}
+function renderSecrets() {
+  const runs = ['secrets', 'keyvault', 'entra'].map(id => state.inv.collectors.filter(c => c.collector === id)).flat();
+  const entra = runs.find(c => c.collector === 'entra');
+  const rows = (state.inv.secrets || []).filter(r => matches([r.name, r.kindLabel, r.where, r.scope, r.location, r.app?.appId, r.thumbprint].join(' ')));
+  const seen = id => { const c = runs.filter(r => r.collector === id); return c.length ? c.map(r => `${r.host} ${new Date(r.collectedAt).toLocaleString()}`).join(', ') : 'not run yet'; };
+  return el('div', {},
+    el('p', { class: 'small pad' }, 'Every secret c360 can see, with where it lives and how to rotate it. Only names, locations and dates are collected: no secret value is ever read, sent or shown. ',
+      `Vaults and secret files on the computer: ${seen('secrets')} (scheduled task "c360 windows collector"). Azure Key Vault: ${seen('keyvault')}. Entra apps: ${seen('entra')}.`),
+    entra?.sample ? el('p', { class: 'small pad s-Expiring' }, 'The Entra rows are SAMPLE DATA from a fictional tenant (F360_TENANT_ID is not set).') : null,
+    ...runs.filter(c => c.errors.length).map(c => el('div', { class: 'empty s-Expired' }, `${c.collector} on ${c.host}: ${c.errors.join(' | ')}`)),
+    grid('secrets', rows, [
+      { key: 'status', label: 'Status', values: r => SECRET_STATUS[r.status][0], cell: secretBadge },
+      { key: 'expires', label: 'Expires', values: r => day(r.expiresAt), sort: r => r.expiresAt || '9', cell: r => day(r.expiresAt) || 'none' },
+      { key: 'kind', label: 'Type', values: r => r.kindLabel },
+      { key: 'where', label: 'Where', values: r => r.where },
+      { key: 'scope', label: 'Computer or tenant', values: r => r.scope },
+      { key: 'name', label: 'Name', values: r => r.name, cell: r => el('span', {}, r.name, r.sample ? el('span', { class: 'small' }, '  sample') : null) },
+      { key: 'changed', label: 'Last changed', values: r => day(r.updatedAt || r.createdAt), sort: r => r.updatedAt || r.createdAt || '0', cell: r => day(r.updatedAt || r.createdAt) || 'not recorded' },
+      { key: 'rotate', label: 'Rotate', values: r => (r.manageUrl ? 'Entra admin center' : 'steps'),
+        cell: r => r.manageUrl ? el('a', { href: r.manageUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Entra admin center') : el('span', { class: 'small' }, 'open for steps') }
+    ], showSecret, runs.length ? 'No secrets match.' : 'No secrets collected yet.'),
+    el('p', { class: 'small pad' }, 'Not collected yet: secrets on other computers (each computer needs its own secrets collector), Windows Credential Manager, GitHub repository secrets, and SCIM tokens.'));
+}
+function showSecret(r) {
+  detail(r.name, [
+    ['Status', secretBadge(r)], ['Type', r.kindLabel], ['Where', r.where], ['Computer or tenant', r.scope], ['Full location', r.location],
+    ['Vault module', r.module], ['Value type', r.valueType], ['Enabled', r.enabled === null || r.enabled === undefined ? null : r.enabled ? 'yes' : 'no'],
+    ['Copy of', r.copyOf ? `vault secret ${r.copyOf.name}${r.copyOf.vault ? ` in vault ${r.copyOf.vault}` : ''}` : null], ['Note', r.note],
+    ['Metadata keys', (r.metadataKeys || []).join(', ')],
+    ['Expires', r.expiresAt ? `${day(r.expiresAt)}${r.daysLeft === null ? '' : ` (${r.daysLeft} days)`}` : 'no expiry date'],
+    ['Last changed', ageText(r)], ['Created', day(r.createdAt)],
+    ['App', r.app?.name], ['Application (client) ID', r.app?.appId], ['Owner', r.app?.owner], ['Protocol', (r.app?.protocol || '').toUpperCase()],
+    ['Thumbprint (SHA-1)', r.thumbprint], ['Key ID', r.keyId], ['Sample data', r.sample ? 'yes, fictional' : null],
+    ['How to rotate', r.rotate], ['Rotate in', r.manageUrl ? el('a', { href: r.manageUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Open in the Entra admin center') : null]
+  ], [el('p', { class: 'small' }, 'c360 never reads secret values; this page shows names, locations and dates only.')]);
+}
+
+const RENEWAL_ORDER = ['Waiting for issuance', 'Issued', 'Waiting for CSR', 'Installed', 'Cancelled'];
+
+function renderRequests() {
+  return el('div', { class: 'empty' },
+    el('p', {}, 'Certificate change requests live in r360 (Remediation 360).'),
+    el('p', {}, 'r360 authors, approves, signs and delivers the enrollment script to the target computer. The computer makes the private key in its own TPM and requests the certificate from the provider chosen in the request. c360 then shows the new certificate on the Issued and Allocations pages.'));
+}
+
+
+// What each collector reads. "Computer" on this page is the PC that RAN the collector, not where certificates live:
+// with one Docker host, every collector runs there (the c360 container plus one Windows task), so every row shows that host.
+const COLLECTOR_READS = {
+  adcs: 'AD CS (pki-lab)', ejbca: 'EJBCA CA (via the pki-lab / Open source Keyfactor)',
+  openbao: 'OpenBao CA (via the pki-lab / Open source Hashicorp)', aws: 'AWS Private CA (via the pki-lab inventory file)',
+  azure: 'Azure Key Vault', kubernetes: 'TLS certificates stored as secrets in the lab Kubernetes cluster, whichever CA issued them (today cert-manager gets them from OpenBao) (via the pki-lab inventory file)',
+  endpoint: 'TLS endpoints: the certificate each server presents (via the pki-lab inventory file)',
+  luna: 'Thales Luna Cloud HSM partition: keys and stored certificates (cmu, read-only)', ct: 'Certificate Transparency logs for your domains (Cert Spotter): every public certificate',
+  file: 'Certificate files on disk (Posh-ACME / Let\'s Encrypt folder)', tlsscan: 'TLS sweep: the certificate each server on the configured networks and ports presents (handshake only)', windows: 'Windows certificate stores and TPM keys of this computer',
+  servicenow: 'ServiceNow "Certificate Revocation" requests (one read-only GET; nothing is written)',
+  entra: 'Microsoft Entra apps: client secrets, app certificates and SAML signing certificates with expiry (read-only Graph, shared f360-collector)',
+  keyvault: 'Azure Key Vault: names and dates of secrets, keys and certificates (list only; values are never read)',
+  secrets: 'Secret names on this computer: every SecretManagement vault (Get-SecretInfo only) and secret files (path and dates only, never opened)',
+  renewal: 'Certificates installed on this computer by a c360 renewal (reported by Request-C360Renewal.ps1), with their TPM keys'
+};
+// Parent groups and display names (collector ids stay as the envelopes name them).
+const COLLECTOR_GROUPS = [
+  ['Certificate authorities', { adcs: 'AD CS', ejbca: 'EJBCA', openbao: 'OpenBao' }],
+  ['Cloud', { aws: 'AWS', azure: 'Azure', entra: 'Microsoft Entra', keyvault: 'Azure Key Vault' }],
+  ['HSM', { luna: 'Thales Luna' }],
+  ['Platforms', { kubernetes: 'Kubernetes' }],
+  // WebTrust = publicly trusted CAs (audited under WebTrust, in browser root stores). c360 sees them through the
+  // public CT logs and the Posh-ACME files; Let's Encrypt is the one you use.
+  ['WebTrust', { ct: "Let's Encrypt and other public CAs (CT logs)", file: "Let's Encrypt (Posh-ACME files)" }],
+  ['Discovery', { endpoint: 'Endpoints', tlsscan: 'TLS sweep' }],
+  ['Local', { windows: 'Windows', secrets: 'Secrets (vaults, files)' }],
+  ['Tickets', { servicenow: 'ServiceNow' }],
+  ['Renewals', { renewal: 'c360 renewal' }]
+];
+const groupOf = id => COLLECTOR_GROUPS.findIndex(([, m]) => id in m);
+const groupRank = id => (groupOf(id) < 0 ? 99 : groupOf(id));
+const collectorGroup = id => (groupOf(id) >= 0 ? COLLECTOR_GROUPS[groupOf(id)][0] : 'Other');
+const collectorName = id => (groupOf(id) >= 0 ? COLLECTOR_GROUPS[groupOf(id)][1][id] : id);
+function renderCollectors() {
+  const inv = state.inv;
+  return el('div', {},
+    el('p', { class: 'small pad' }, `A collector is a read-only script that pulls certificates and keys from one source and drops the result in c360's inbox. "Computer" is the PC that ran it. The c360 container on ${state.hostName} runs pkilab, luna, ct, file, tlsscan, entra and keyvault every hour, and a scheduled task on ${state.hostName} runs windows, servicenow and secrets. When another PC gets the windows collector, its rows show that PC's name.`),
+    grid('collectors', [...inv.collectors].sort((a, b) => groupRank(a.collector) - groupRank(b.collector) || collectorName(a.collector).localeCompare(collectorName(b.collector))), [
+      { key: 'group', label: 'Group', values: c => collectorGroup(c.collector), sort: c => groupRank(c.collector), cell: c => el('strong', {}, collectorGroup(c.collector)) },
+      { key: 'collector', label: 'Collector', values: c => collectorName(c.collector) },
+      { key: 'reads', label: 'What it reads', values: c => COLLECTOR_READS[c.collector] || c.collector, cell: c => el('span', { class: 'small' }, COLLECTOR_READS[c.collector] || '') },
+      { key: 'host', label: 'Computer (ran on)', values: c => c.host },
+      { key: 'when', label: 'Collected', values: c => new Date(c.collectedAt).toLocaleString(), sort: c => c.collectedAt },
+      { key: 'certs', label: 'Certificates', values: c => c.certificates, sort: c => c.certificates, num: true },
+      { key: 'keys', label: 'Keys', values: c => c.keys, sort: c => c.keys, num: true },
+      { key: 'requests', label: 'Tickets', values: c => c.requests ?? '', sort: c => c.requests ?? -1, num: true },
+      { key: 'credentials', label: 'App credentials', values: c => (c.credentials === undefined ? '' : `${c.credentials}${c.sample ? ' (sample)' : ''}`), sort: c => c.credentials ?? -1, num: true },
+      { key: 'secrets', label: 'Secret names', values: c => c.secrets ?? '', sort: c => c.secrets ?? -1, num: true },
+      { key: 'errors', label: 'Problems', values: c => (c.errors.length ? c.errors : ['none']), cell: c => el('span', { class: 'small' }, c.errors.join(' | ')) }
+    ], null, 'No collectors match.'),
+    inv.rejected?.length ? el('div', { class: 'empty' }, `Rejected inbox files: ${inv.rejected.map(r => `${r.file} (${r.problems.join('; ')})`).join(', ')}`) : null);
+}
+
+function detail(title, pairs, extra = []) {
+  const a = $('detail');
+  a.hidden = false;
+  a.replaceChildren(el('h2', {}, title), el('dl', {}, pairs.filter(([, v]) => v !== null && v !== undefined && v !== '')
+    .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])), ...extra.filter(Boolean));
+}
+
+function showCert(c) {
+  const key = c.keyId ? state.inv.keys.find(k => k.id === c.keyId) : null;
+  detail(c.commonName || c.subject || 'Certificate', [
+    ['Status', badge(c.status, `s-${c.status}`)], ['Provider', c.provider], ['Renewal', c.renewal],
+    ['Posture', c.posture ? el('div', {}, badge(c.posture.grade.toUpperCase(), `g-${c.posture.grade}`), ...c.posture.findings.map(f => el('div', { class: 'small' }, `${f.check}: ${f.detail}`))) : null],
+    ['Signature hash', c.signatureHash],
+    ['Replaced by', c.replacedBy ? linkButton('newer certificate with the same name', () => showCert(state.inv.certificates.find(x => x.id === c.replacedBy))) : null], ['Subject', c.subject], ['DNS names', (c.dnsNames || []).join(', ')],
+    ['Issuer', c.issuer], ['Serial', c.serial], ['Valid from', day(c.notBefore)], ['Expires', `${day(c.notAfter)} (${c.daysRemaining} days)`],
+    ['Key algorithm', c.keyAlgorithm], ['SHA-256', c.sha256], ['SHA-1', c.sha1], ['Public key hash', c.spkiSha256],
+    ['Key', key ? linkButton(`${key.label || key.id} (${key.protection})`, () => showKey(key)) : 'not seen by any key collector'],
+    ['Installed at', c.allocations.length ? el('div', {}, c.allocations.map(a => el('div', {}, `${a.host}: ${a.location || a.collector}`))) : 'not found on any computer'],
+    ['All sightings', el('div', {}, c.observations.map(o => el('div', {}, `${o.collector} on ${o.host}: ${o.location || ''}${o.status ? ` [${o.status}]` : ''}`)))]
+  ], [c.hasDer ? el('p', {}, el('a', { href: `/api/certificates/${encodeURIComponent(c.id)}/pem` }, 'Download PEM'), '   ',
+    linkButton('Test this certificate', () => { state.test = { ...state.test, certId: c.id, result: null }; go('certtest'); })) : null,
+    c.isCA ? null : renewForm(c)]);
+}
+
+function showKey(k) {
+  const certs = state.inv.certificates.filter(c => k.certificateIds.includes(c.id));
+  detail(k.label || 'Key', [
+    ['Protection', badge(k.protection, `p-${k.protection}`)], ['Store', k.store], ['Algorithm', k.algorithm],
+    ['Exportable', k.extractable === null ? 'unknown' : k.extractable ? 'yes' : 'no'], ['Public key hash', k.spkiSha256],
+    ['Attributes', Object.keys(k.attributes || {}).length ? Object.entries(k.attributes).map(([a, v]) => `${a}=${v}`).join(', ') : null],
+    ['Objects', Object.keys(k.objects || {}).length ? Object.entries(k.objects).map(([a, v]) => `${a}: ${v}`).join(', ') : null],
+    ['Certificates', certs.length ? el('div', {}, certs.map(c => el('div', {}, linkButton(`${c.commonName || c.subject} (expires ${day(c.notAfter)})`, () => showCert(c))))) : 'none']
+  ]);
+}
+
+const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
+function render() {
+  if (!state.inv) return;
+  document.querySelectorAll('.side [data-tab]').forEach(b => { if (b.dataset.tab === state.tab) { b.setAttribute('aria-current', 'page'); $('page-title').textContent = b.textContent; } else b.removeAttribute('aria-current'); });
+  const t = state.tab, certTab = t === 'issued' || t === 'allocations' || t === 'expiry' || t === 'posture', inventoryTab = INVENTORY_TABS.includes(t);
+  $('tiles').hidden = $('filters').hidden = !inventoryTab;
+  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (inventoryTab) tiles();
+  $('showDone').closest('.check').hidden = t !== 'expiry';
+  $('sharedOnly').closest('.check').hidden = t !== 'allocations';
+  $('status').disabled = $('hideCa').disabled = $('hidePlatform').disabled = $('source').disabled = !certTab;
+  $('hsmStore').hidden = t !== 'hsm';
+  for (const id of ['source', 'status']) $(id).hidden = t === 'secrets';
+  for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets';
+  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
+  $('view').replaceChildren(pages[t]());
+}
+// Pages live in the URL (#expiry, #certtest ...), so Back, refresh and shared links open the same page (360 standard).
+// #entra was the Entra apps page; it is now part of Secrets, so old links and bookmarks still land there.
+const TAB_ALIASES = { entra: 'secrets' };
+const tabFromHash = () => { const raw = decodeURIComponent(location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]); const t = TAB_ALIASES[raw] || raw; return document.querySelector(`.side [data-tab="${CSS.escape(t)}"]`) ? t : null; };
+function go(tab) {
+  state.tab = tab; $('detail').hidden = true; render();
+  if (tabFromHash() !== tab) history.pushState(null, '', `#${tab}`);
+}
+state.tab = tabFromHash() || state.tab;
+window.addEventListener('hashchange', () => { const t = tabFromHash(); if (t && t !== state.tab) go(t); });
+window.addEventListener('popstate', () => { const t = tabFromHash(); if (t && t !== state.tab) go(t); });
+['q', 'source', 'status', 'hideCa', 'hidePlatform', 'sharedOnly', 'showDone', 'hsmStore'].forEach(id => $(id).addEventListener('input', render));
+$('refresh').addEventListener('click', load);
+load().catch(err => { $('view').replaceChildren(el('div', { class: 'empty' }, `Could not load inventory: ${err.message}`)); });
+
+// ---------------- New hire (the start page) ----------------
+// For someone just handed certificate management: what needs them today (live), what they now own, a first-week plan,
+// what people will ask, the words they will hear, and what c360 does not do. Content and the live checks: newhire.js.
+const NEWHIRE_DONE_KEY = 'c360.newhire.done';
+function newhireDone() { try { const v = JSON.parse(localStorage.getItem(NEWHIRE_DONE_KEY) || '[]'); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } }
+function saveNewhireDone(set) { try { localStorage.setItem(NEWHIRE_DONE_KEY, JSON.stringify([...set])); } catch { /* storage unavailable: ticks last for this visit */ } }
+function openLink(l) {
+  return el('button', { type: 'button', onclick: () => { if (l.band !== undefined) state.band = l.band; go(l.tab); } }, l.label);
+}
+const pageLinks = links => links.flatMap((l, i) => [i ? ', ' : '', linkButton(l.label, () => { if (l.band !== undefined) state.band = l.band; go(l.tab); })]);
+function renderNewHire() {
+  const N = window.C360_NEWHIRE;
+  if (!N) return el('div', { class: 'empty' }, 'New hire content did not load (newhire.js).');
+  const items = N.today(state.inv, state.renewals || []);
+  const open = items.filter(i => i.grade !== 'ok'), done = newhireDone();
+  const section = (id, title, ...kids) => el('section', { class: 'nh-section', id: `nh-${id}`, 'aria-labelledby': `nh-${id}-h` }, el('h2', { id: `nh-${id}-h` }, title), ...kids);
+  const week = el('ol', { class: 'nh-week' }, N.WEEK.map(w => {
+    const box = el('input', { type: 'checkbox', id: `nh-w-${w.id}` });
+    box.checked = done.has(w.id);
+    box.addEventListener('change', () => { const d = newhireDone(); if (box.checked) d.add(w.id); else d.delete(w.id); saveNewhireDone(d); li.classList.toggle('nh-done', box.checked); });
+    const li = el('li', { class: done.has(w.id) ? 'nh-done' : '' },
+      el('div', { class: 'nh-week-head' }, box, el('label', { for: `nh-w-${w.id}` }, el('span', { class: 'small' }, `${w.day}  `), el('strong', {}, w.title))),
+      el('p', {}, w.text), el('div', {}, openLink(w.link)));
+    return li;
+  }));
+  return el('div', { class: 'pad nh' },
+    el('div', { class: 'nh-hero' },
+      el('h2', {}, 'You own certificate management. Start here.'),
+      ...N.INTRO.map(t => el('p', {}, t)),
+      el('p', { class: 'small' }, 'This page is the map: what needs you today, what the job is, a plan for your first week, and where in c360 each part lives. Every page in the menu is read-only to look at.')),
+    section('today', 'What needs you today',
+      el('p', { class: 'small' }, open.length ? `${open.length} of ${items.length} things need attention, most urgent first. Each button opens the page that shows the detail.` : 'Nothing needs you right now. Keep the daily habit: Collectors, then Expiry.'),
+      el('ul', { class: 'nh-today' }, [...open, ...items.filter(i => i.grade === 'ok')].map(i => el('li', { class: `nh-item nh-${i.grade}` },
+        el('span', { class: `nh-n g-${i.grade === 'ok' ? 'ok' : i.grade === 'bad' ? 'bad' : 'warn'}` }, i.grade === 'ok' ? '\u2713' : String(i.n)),
+        el('div', {}, el('strong', {}, i.title), el('div', { class: 'small' }, i.say)),
+        openLink(i.link))))),
+    section('estate', 'What you are responsible for',
+      el('ul', { class: 'nh-estate' }, N.estate(state.inv).map(f => el('li', {}, f.text, ' ', linkButton(f.link.label, () => go(f.link.tab)))))),
+    section('own', 'The job, and where each part lives in c360',
+      el('div', { class: 'table-wrap' }, el('table', { class: 'nh-table' },
+        el('thead', {}, el('tr', {}, el('th', {}, 'What you own'), el('th', {}, 'Why it matters'), el('th', {}, 'Where in c360'), el('th', {}, 'How often'))),
+        el('tbody', {}, N.OWN.map(o => el('tr', {}, el('td', {}, el('strong', {}, o.job)), el('td', { class: 'small' }, o.why), el('td', {}, pageLinks(o.where)), el('td', { class: 'small' }, o.when))))))),
+    section('week', 'Your first week',
+      el('p', { class: 'small' }, 'In this order: the inventory has to be complete before its numbers mean anything, and outages come before tidying up. Tick each step when it is done; the ticks are kept in this browser.'),
+      week),
+    section('asks', 'When someone comes to you',
+      el('dl', { class: 'nh-asks' }, N.ASKS.flatMap(a => [el('dt', {}, a.ask), el('dd', {}, el('p', {}, a.answer), el('div', { class: 'small' }, 'Go to: ', pageLinks(a.links)))]))),
+    section('terms', 'Words you will hear',
+      el('dl', { class: 'nh-terms' }, N.TERMS.flatMap(t => [el('dt', {}, t.term), el('dd', {}, t.means, ' ', el('span', { class: 'small' }, 'In c360: ', pageLinks(t.where)))]))),
+    section('limits', 'What c360 does not do for you',
+      el('ul', {}, N.LIMITS.map(l => el('li', {}, l)))));
+}
+
+// ---------------- Tests ----------------
+const STATUS_LABEL = { pass: 'PASS', warn: 'WARN', fail: 'FAIL', info: 'INFO' };
+const stBadge = st => badge(STATUS_LABEL[st] || st, `st-${st}`);
+async function postJson(url, body) {
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'X-C360-Request': '1' }, body: JSON.stringify(body || {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+function checkList(checks) {
+  return el('ul', { class: 'checks' }, checks.map(c => el('li', {},
+    el('span', {}, stBadge(c.status)), el('span', { class: 'nm' }, c.name, c.ms !== undefined ? el('span', { class: 'small' }, `  ${c.ms} ms`) : null),
+    c.detail ? el('span', { class: 'dt' }, c.detail) : null,
+    c.group ? el('details', {}, el('summary', {}, 'Show checks'), checkList(c.group)) : null)));
+}
+// navigator.clipboard exists only in a secure context (https or localhost). Opened over the LAN as plain http (for
+// example http://c360.example.test:3360 from another PC) it is undefined, so fall back to a hidden textarea + execCommand.
+function copyText(text) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) return navigator.clipboard.writeText(text).then(() => true, () => legacyCopy(text));
+  return Promise.resolve(legacyCopy(text));
+}
+function legacyCopy(text) {
+  const ta = el('textarea', { readonly: '', 'aria-hidden': 'true', class: 'copybuf' });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+function copyButton(text) {
+  return el('button', { type: 'button', onclick: async e => {
+    e.stopPropagation();
+    const b = e.currentTarget, ok = await copyText(text);
+    b.textContent = ok ? 'Copied' : 'Select the text and press Ctrl+C';
+    setTimeout(() => { b.textContent = 'Copy'; }, 3000);
+  } }, 'Copy');
+}
+let scriptsCache = null;
+async function scripts() { if (!scriptsCache) scriptsCache = await (await fetch('/api/tests/scripts')).json(); return scriptsCache; }
+
+function renderCertTest() {
+  const t = state.test;
+  const wrap = el('div', { class: 'pad' }, el('h2', {}, 'Certificate test'),
+    el('p', { class: 'small' }, 'Pick a certificate and a test script. The container runs the network checks now (CRL, delta CRL, AIA, OCSP, chain). The Windows script also asks the host runner on the Docker host for certutil -verify -urlfetch and the machine trust stores. Read-only: nothing is issued, revoked or installed.'));
+  const testable = state.inv.certificates.filter(c => c.hasDer);
+  const search = el('input', { type: 'search', placeholder: `Search ${testable.length} certificates that have full DER`, value: t.q, 'aria-label': 'Search certificates' });
+  const picker = el('div', { class: 'picker' });
+  const fill = () => {
+    const q = search.value.trim().toLowerCase();
+    t.q = search.value;
+    const rows = testable.filter(c => !q || [c.commonName, c.subject, c.issuer, ...(c.dnsNames || [])].join(' ').toLowerCase().includes(q)).slice(0, 100);
+    picker.replaceChildren(...rows.map(c => el('button', { type: 'button', class: c.id === t.certId ? 'sel' : '', 'aria-pressed': String(c.id === t.certId), onclick: () => { t.certId = c.id; t.result = null; render(); } },
+      badge(c.status, `s-${c.status}`), ` ${c.commonName || c.subject} `, el('span', { class: 'small' }, `${c.provider || c.issuerCommonName || ''} · ${c.sources.join(', ')} · expires ${day(c.notAfter)}`))));
+    if (!rows.length) picker.append(el('div', { class: 'small' }, 'No match.'));
+  };
+  search.addEventListener('input', fill);
+  fill();
+  const sel = el('select', { 'aria-label': 'Test script' });
+  scripts().then(s => { sel.replaceChildren(...s.scripts.map(x => el('option', { value: x.id }, x.name))); sel.value = t.script;
+    hb.textContent = s.hostRunner.lastSeen ? `${state.hostName} host runner last ran ${new Date(s.hostRunner.lastSeen).toLocaleString()}` : `${state.hostName} host runner has not run yet (scheduled task "c360 host tests")`; });
+  sel.addEventListener('change', () => { t.script = sel.value; });
+  const hb = el('span', { class: 'small' });
+  const cert = testable.find(c => c.id === t.certId);
+  const run = el('button', { type: 'button', onclick: async () => {
+    if (!cert) return;
+    t.running = true; t.result = null; render();
+    try { t.result = await postJson(`/api/tests/certificate/${encodeURIComponent(cert.id)}`, { script: t.script }); }
+    catch (err) { t.result = { error: err.message }; }
+    t.running = false; render();
+    if (t.result?.host?.id) pollHost(t.result.host.id);
+  } }, t.running ? 'Running...' : 'Run test');
+  if (!cert || t.running) run.disabled = true;
+  wrap.append(search, picker, el('div', { class: 'row' }, el('strong', {}, cert ? (cert.commonName || cert.subject) : 'No certificate picked'), sel, run, hb));
+  const r = t.result;
+  if (r?.error) wrap.append(el('div', { class: 'empty' }, r.error));
+  if (r && !r.error) {
+    wrap.append(el('h3', {}, `Results: ${r.scriptName}`), el('p', { class: 'small' }, `Ran in the ${r.ranOn} at ${new Date(r.ranAt).toLocaleString()}`), checkList(r.checks));
+    if (r.host) wrap.append(el('h3', {}, `Windows checks on ${state.hostName}`), el('div', { id: 'hostResult' }, hostView(r.hostResult || { state: 'queued' })));
+    wrap.append(el('h3', {}, 'Certificate properties'), el('dl', { class: 'props' }, Object.entries(r.properties).filter(([, v]) => v).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])));
+    wrap.append(el('h3', {}, 'PowerShell: run these yourself on any Windows PC'), ...r.commands.map(c => el('div', { class: 'cmd' }, el('div', { class: 'lbl' }, el('span', {}, c.label), copyButton(c.cmd)), el('pre', {}, c.cmd))));
+  }
+  return wrap;
+}
+function hostView(h) {
+  if (h.state !== 'done') return el('p', { class: 'small' }, `Queued. The ${state.hostName} host runner picks it up within a minute...`);
+  return el('div', {}, el('p', { class: 'small' }, `Ran on ${h.ranOn} as ${h.ranAs} at ${new Date(h.ranAt).toLocaleString()}`), checkList(h.checks),
+    h.certutil ? el('details', {}, el('summary', {}, 'certutil -verify -urlfetch output'), el('pre', {}, h.certutil)) : null);
+}
+async function pollHost(id) {
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 5000));
+    const h = await (await fetch(`/api/tests/host/${id}`)).json().catch(() => null);
+    if (!h || state.test.result?.host?.id !== id) return;
+    if (h.state === 'done') { state.test.result.hostResult = h; if (state.tab === 'certtest') render(); return; }
+  }
+}
+
+const ISSUERS = [['adcs', 'Test AD CS', 'Validates live AD CS-issued certificates end to end: CRL and delta CRL freshness and signature, AIA issuer download, OCSP, chain to the root.'],
+  ['openbao', 'Test OpenBao', 'Health and seal status, CA certificate expiry, CRL freshness and signature, ACME availability.'],
+  ['letsencrypt', "Test Let's Encrypt", 'ACME directories (production and staging), renewal window (ARI) for each of your certificates, CRL and chain.']];
+function renderIssuerTest() {
+  const wrap = el('div', { class: 'pad' }, el('h2', {}, 'Issuer tests'),
+    el('p', { class: 'small' }, 'Synthetic transactions against each certificate issuer, run from the c360 container. Read-only: they download CRLs, issuer certificates and status, and never request or revoke a certificate.'));
+  wrap.append(el('div', { class: 'buttons' }, ISSUERS.map(([k, label]) => {
+    const b = el('button', { type: 'button', onclick: () => runIssuer(k) }, state.issuer[k]?.running ? `${label}...` : label);
+    if (state.issuer[k]?.running) b.disabled = true;
+    return b;
+  })));
+  for (const [k, label, what] of ISSUERS) {
+    const r = state.issuer[k];
+    wrap.append(el('h3', {}, label, r?.status ? '  ' : null, r?.status ? stBadge(r.status) : null), el('p', { class: 'small' }, what));
+    if (r?.error) wrap.append(el('div', { class: 'empty' }, r.error));
+    if (r?.checks) wrap.append(el('p', { class: 'small' }, `Ran at ${new Date(r.ranAt).toLocaleString()}`), checkList(r.checks));
+  }
+  return wrap;
+}
+async function runIssuer(k) {
+  state.issuer[k] = { running: true }; render();
+  try { state.issuer[k] = await postJson(`/api/tests/issuer/${k}`); } catch (err) { state.issuer[k] = { error: err.message }; }
+  render();
+}
+
+// ---- Tests > Troubleshooting: top 10 PKI troubleshooting steps (content in troubleshooting.js) ----
+function troubleRun(r) {
+  return el('button', { type: 'button', onclick: () => {
+    if (r.script) { state.test.script = r.script; state.test.result = null; }
+    go(r.tab);
+    if (r.issuer) runIssuer(r.issuer);
+  } }, r.label);
+}
+function troubleTable(checks, stepOf) {
+  return el('table', { class: 'trouble' },
+    el('thead', {}, el('tr', {}, el('th', {}, 'Check that failed'), el('th', {}, 'Result'), el('th', {}, 'What to do'))),
+    el('tbody', {}, checks.map(c => el('tr', {}, el('td', {}, el('strong', {}, c.check), stepOf ? el('div', { class: 'small' }, stepOf(c)) : null),
+      el('td', { class: 'small' }, c.result), el('td', {}, c.fix)))));
+}
+const troubleCommands = cmds => (cmds || []).map(c => el('div', { class: 'cmd' }, el('div', { class: 'lbl' }, el('span', { class: 'small' }, c.label), copyButton(c.cmd)), el('pre', {}, c.cmd)));
+function renderTroubleshooting() {
+  const T = window.C360_TROUBLESHOOTING;
+  if (!T) return el('div', { class: 'empty' }, 'Troubleshooting content did not load (troubleshooting.js).');
+  const wrap = el('div', { class: 'pad trouble-doc' }, el('h2', {}, 'Top 10 PKI certificate troubleshooting steps'),
+    el('p', {}, 'Start here: open Certificate test, pick the certificate that fails, and run "Everything"; if an app on Windows still fails, run the Windows script too. Then go down the steps below in order: each one names the test that automates it, the button that opens or runs that test, and what to do for every failed check that test can report. Issuer tests and their failures are at the end, followed by what is not automated yet.'),
+    el('p', { class: 'small' }, 'Every test here is read-only. The fixes are changes you make yourself on the CA, the server or the client; c360 does not make them.'));
+  const index = el('ol', { class: 'trouble-index' }, T.STEPS.map((s, i) => el('li', {}, linkButton(s.title, () => document.getElementById(`trouble-${s.id}`)?.scrollIntoView({ behavior: 'smooth' })),
+    el('span', { class: 'small' }, s.checks.length ? `  ${[...new Set(s.checks.map(c => c.check))].join(', ')}` : '  no automated check yet'))));
+  wrap.append(index);
+  T.STEPS.forEach((s, i) => {
+    wrap.append(el('section', { id: `trouble-${s.id}`, class: 'trouble-step' },
+      el('h3', {}, `${i + 1}. ${s.title}`), el('p', {}, s.why),
+      s.run?.length ? el('div', { class: 'row' }, el('span', { class: 'small' }, 'Automation:'), s.run.map(troubleRun)) : null,
+      s.gap ? el('p', { class: 'small s-Expiring' }, s.gap) : null,
+      s.checks.length ? troubleTable(s.checks) : null,
+      s.fix ? el('p', {}, s.fix) : null,
+      ...troubleCommands(s.commands)));
+  });
+  wrap.append(el('h2', { class: 'trouble-gap' }, 'When an issuer test fails'),
+    el('p', { class: 'small' }, 'Tests > Issuer tests runs these from the c360 container. A "Validate" line wraps a full certificate test of a real certificate from that issuer; open "Show checks" and use the steps above.'));
+  for (const s of T.ISSUERS) {
+    wrap.append(el('section', { class: 'trouble-step' }, el('h3', {}, s.title),
+      el('div', { class: 'row' }, el('span', { class: 'small' }, 'Automation:'), troubleRun({ tab: 'issuertest', issuer: s.issuer, label: `Run ${s.title}` })),
+      troubleTable(s.checks), ...troubleCommands(s.commands)));
+  }
+  wrap.append(el('h2', { class: 'trouble-gap' }, 'Not automated yet'), el('ul', {}, T.GAPS.map(g => el('li', {}, g))));
+  return wrap;
+}

@@ -1,0 +1,45 @@
+# c360: dashboard + scheduled collectors + Let's Encrypt + Luna tools in ONE container.
+# Everything specific to your site comes from .env (copy .env.sample to .env; .env is never committed) and from
+# config/c360.container.json (copy config/c360.container.sample.json; also never committed).
+# First time: run scripts\Initialize-C360Host.ps1 on the Docker host.
+services:
+  c360:
+    build: .
+    image: c360:local
+    container_name: c360
+    restart: unless-stopped
+    ports:
+      # 127.0.0.1 = this PC only. Set C360_PUBLISH_IP=0.0.0.0 in .env to reach it from other PCs on the LAN
+      # (no sign-in yet: pair it with a firewall rule limited to the local subnet).
+      - "${C360_PUBLISH_IP:-127.0.0.1}:3360:3360"
+    # A lab CA may publish CRL/AIA under a name only the lab's own DNS knows. LAB_PKI_HOST / LAB_PKI_IP map it for
+    # the container; unset, the name points nowhere and the AD CS test reports that.
+    extra_hosts:
+      - "${LAB_PKI_HOST:-pki.lab.example.test}:${LAB_PKI_IP:-127.0.0.2}"
+    environment:
+      C360_HOST: ${C360_HOST:-c360-host}
+      C360_ACME_CONTACT: ${C360_ACME_CONTACT:-}
+      C360_ALLOWED_HOSTS: ${C360_ALLOWED_HOSTS:-}                          # extra DNS names for the dashboard (localhost and IPs always work)
+      # Entra tenant scan (entra collector). IDs are not secret; the client secret comes in as the f360_client_secret
+      # file below (F360_CLIENT_SECRET_FILE). No F360_TENANT_ID = the fictional sample tenant, marked as sample.
+      F360_TENANT_ID: ${F360_TENANT_ID:-}
+      F360_CLIENT_ID: ${F360_CLIENT_ID:-}
+      # Azure Key Vaults whose secret/key/certificate NAMES the keyvault collector lists (comma-separated; empty = off).
+      # Same sign-in as the entra collector; the app needs "Key Vault Reader" (or a List-only access policy) on each vault.
+      C360_KEYVAULTS: ${C360_KEYVAULTS:-}
+    secrets:
+      - luna_co_pin
+      - f360_client_secret
+    volumes:
+      - ./data/inbox:/data/inbox                                            # envelopes (container + host windows collector)
+      - ./data/tests:/data/tests                                            # test requests for the host runner and its results
+      - ./data/csr:/data/csr                                                # CSRs to send to Let's Encrypt, issued certs come back here
+      - ./config:/app/config:ro                                             # your c360.container.json (not committed)
+      - ${C360_LUNA_CLIENT_DIR:-./local/luna-client}:/opt/luna-src:ro       # Thales DPoD Linux client (holds client secret)
+      - ${C360_POSH_ACME_DIR:-./local/posh-acme}:/data/posh-acme            # Let's Encrypt state (ACME account keys)
+      - ${C360_LAB_INVENTORY_DIR:-./local/lab-inventory}:/mnt/lab-inventory:ro   # lab inventory (AD CS, EJBCA, OpenBao, ...)
+secrets:
+  luna_co_pin:
+    file: ${C360_LUNA_PIN_FILE:-./local/secrets/luna-co-pin}                # written by Initialize-C360Host.ps1, ACL: you only
+  f360_client_secret:
+    file: ${C360_F360_SECRET_FILE:-./local/secrets/f360-client-secret}      # Entra app client secret, written by Initialize-C360Host.ps1 (empty until set)

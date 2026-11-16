@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Certificates 360</title>
+  <link rel="stylesheet" href="360-base.css">
+  <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
+  <script type="module" src="shell.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <nav class="rail" id="rail" data-rail aria-label="Main">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">C</span>
+        <div><div class="brand-name">Certificates 360</div><div class="brand-sub">Certificates and keys</div></div>
+      </div>
+      <div id="app-switcher" class="app-switcher" data-app="c-360"></div>
+      <div class="side">
+        <a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"></span>New hire</a>
+        <button type="button" class="nav-label" aria-expanded="true" data-section="inventory"><span>Inventory</span><span class="nav-chevron" aria-hidden="true"></span></button>
+        <a class="nav-item" href="#expiry" data-tab="expiry"><span data-nav-icon="calendar-clock"></span>Expiry</a>
+        <a class="nav-item" href="#posture" data-tab="posture"><span data-nav-icon="gauge"></span>Posture</a>
+        <a class="nav-item" href="#issued" data-tab="issued"><span data-nav-icon="file-badge"></span>Issued</a>
+        <a class="nav-item" href="#hsm" data-tab="hsm"><span data-nav-icon="hard-drive"></span>HSM</a>
+        <a class="nav-item" href="#allocations" data-tab="allocations"><span data-nav-icon="map-pin"></span>Allocations</a>
+        <a class="nav-item" href="#discovery" data-tab="discovery"><span data-nav-icon="radar"></span>Discovery</a>
+        <a class="nav-item" href="#secrets" data-tab="secrets"><span data-nav-icon="key-round"></span>Secrets</a>
+        <a class="nav-item" href="#collectors" data-tab="collectors"><span data-nav-icon="plug"></span>Collectors</a>
+        <button type="button" class="nav-label" aria-expanded="true" data-section="changes"><span>Changes</span><span class="nav-chevron" aria-hidden="true"></span></button>
+        <a class="nav-item" href="#renewals" data-tab="renewals"><span data-nav-icon="refresh-ccw"></span>Renewals</a>
+        <a class="nav-item" href="#revocations" data-tab="revocations"><span data-nav-icon="ban"></span>Revocations</a>
+        <a class="nav-item" href="#requests" data-tab="requests"><span data-nav-icon="git-pull-request"></span>Change requests</a>
+        <button type="button" class="nav-label" aria-expanded="true" data-section="tests"><span>Tests</span><span class="nav-chevron" aria-hidden="true"></span></button>
+        <a class="nav-item" href="#certtest" data-tab="certtest"><span data-nav-icon="test-tube"></span>Certificate test</a>
+        <a class="nav-item" href="#issuertest" data-tab="issuertest"><span data-nav-icon="stamp"></span>Issuer tests</a>
+        <a class="nav-item" href="#troubleshooting" data-tab="troubleshooting"><span data-nav-icon="wrench"></span>Troubleshooting</a>
+      </div>
+      <div class="rail-tools"><button id="theme-toggle" type="button" aria-pressed="false"><span class="theme-label">Dark mode</span></button></div>
+    </nav>
+    <div class="content">
+      <div class="context">
+        <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="rail" aria-expanded="false">Menu</button>
+        <h1 id="page-title">New hire</h1>
+        <span id="generated" class="muted"></span>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <section id="tiles" class="tiles" aria-label="Summary"></section>
+      <div class="filters" id="filters">
+        <input id="q" type="search" placeholder="Search subject, DNS name, issuer, label" aria-label="Search">
+        <select id="hsmStore" aria-label="HSM" hidden><option value="">All HSMs</option></select>
+        <select id="source" aria-label="Provider"><option value="">All providers</option></select>
+        <select id="status" aria-label="Status">
+          <option value="">All statuses</option><option>Expired</option><option>Expiring</option><option>Revoked</option><option>Valid</option>
+        </select>
+        <label class="check"><input id="hideCa" type="checkbox"> Hide CA certificates</label>
+        <span class="check"><label><input id="hidePlatform" type="checkbox" checked> Hide Windows device certificates</label><button type="button" class="tip" popovertarget="tip-platform" aria-label="More about Windows device certificates">?</button><span id="tip-platform" class="tip-text" popover role="tooltip">Entra device registration, Intune MDM: Windows issues and renews these itself.</span></span>
+        <label class="check"><input id="sharedOnly" type="checkbox"> Shared only</label>
+        <span class="check"><label><input id="showDone" type="checkbox"> Show history</label><button type="button" class="tip" popovertarget="tip-history" aria-label="More about history">?</button><span id="tip-history" class="tip-text" popover role="tooltip">Revoked certificates, certificates a newer one with the same name and issuer already replaces, and expired certificates installed nowhere.</span></span>
+      </div>
+      <main>
+        <div id="view" class="table-wrap"></div>
+        <aside id="detail" hidden></aside>
+      </main>
+    </div>
+  </div>
+  <script src="troubleshooting.js"></script>
+  <script src="newhire.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

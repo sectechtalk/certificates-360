@@ -1,0 +1,236 @@
+// c360 server: serves the dashboard and the inventory built from the collector inbox.
+// Binds to 127.0.0.1 only. Sign-in (Entra, like e360) comes before it is ever exposed beyond this PC.
+import express from 'express';
+import { createCspReports, REPORT_ONLY_POLICY } from './csp-report.mjs';
+import { requestGuard, configuredHosts } from './request-guard.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadInbox, inboxSignature } from './store.mjs';
+import { buildInventory } from './model.mjs';
+import { createScheduler } from './scheduler.mjs';
+import { SCRIPTS, testCertificate, testIssuer } from './tests.mjs';
+import { certInfo } from './pkix.mjs';
+import { createHostQueue } from './hostqueue.mjs';
+import { matchRevocations, proofFromTest, STAGES } from './revocations.mjs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRenewalStore, submitCommands, caChain, defenderCommands } from './renewals.mjs';
+import { createAgentStore } from './agents.mjs';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
+const port = Number(process.env.PORT || 3360);
+const host = process.env.C360_BIND || '127.0.0.1';
+const testsDir = path.resolve(process.env.C360_TESTS || path.join(root, 'data', 'tests'));
+const csrDir = path.resolve(process.env.C360_CSR || path.join(root, 'data', 'csr'));
+function siteConfig() {
+  const file = process.env.C360_CONFIG || path.join(root, 'collectors', 'c360.config.json');
+  try { return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; }
+}
+const testConfig = () => siteConfig().tests || {};
+const inventoryOptions = () => ({ expectedIssuers: Array.isArray(siteConfig().ct?.expectedIssuers) ? siteConfig().ct.expectedIssuers : [], site: siteConfig().renewal || {} });
+// What discovery looks at, for the text on the Discovery page: CT domains and expected CAs, TLS sweep targets and ports.
+export function discoverySettings(cfg = {}) {
+  const list = v => (Array.isArray(v) ? v.map(String) : []);
+  return {
+    domains: list(cfg.ct?.domains), includeSubdomains: cfg.ct?.includeSubdomains !== false, expectedIssuers: list(cfg.ct?.expectedIssuers),
+    targets: (Array.isArray(cfg.tlsscan?.targets) ? cfg.tlsscan.targets : []).map(t => ({ target: String(t.cidr || t.host || ''), ports: list(t.ports ?? [443]).map(Number) })).filter(t => t.target),
+    timeoutMs: Number(cfg.tlsscan?.timeoutMs ?? 1500), throttle: Number(cfg.tlsscan?.throttle ?? 64)
+  };
+}
+
+export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler = null, fetchImpl = (...a) => fetch(...a),
+  hostQueue = createHostQueue(testsDir), tests = testConfig, options = inventoryOptions, proofsDir = testsDir,
+  renewals = createRenewalStore(csrDir, { inboxDir, now }), agents = createAgentStore(csrDir, { now }), renewalConfig = () => siteConfig().renewal || {}, discoveryConfig = () => discoverySettings(siteConfig()) } = {}) {
+  const app = express();
+  // Trusted Types in report-only mode (Modern Web Guidance): the browser reports HTML/script sinks fed plain strings, blocking nothing.
+  const cspReports = createCspReports();
+  app.locals.cspReports = cspReports;
+  app.use(cspReports.router);
+  app.use(express.json({ limit: '64kb' }));
+  // Parsing thousands of certificates on every request is wasteful: rebuild only when an inbox file changes
+  // (or at most hourly, so day counts stay current).
+  let cache = { key: null, at: 0, value: null };
+  async function inventory() {
+    const key = await inboxSignature(inboxDir);
+    if (cache.key === key && Date.now() - cache.at < 3600_000) return cache.value;
+    const { envelopes, rejected } = await loadInbox(inboxDir);
+    cache = { key, at: Date.now(), value: { inv: buildInventory(envelopes, now(), options()), rejected } };
+    return cache.value;
+  }
+  app.disable('x-powered-by');
+  // Host / Origin / custom-header guard (no sign-in yet): runs before every route except the CSP report collector.
+  app.use(requestGuard({ allowedHosts: () => configuredHosts({ serverUrl: renewalConfig().serverUrl }) }));
+  app.use((req, res, next) => {
+    res.set({ 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+      'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
+      'Content-Security-Policy-Report-Only': REPORT_ONLY_POLICY });
+    next();
+  });
+  app.get('/api/health', (req, res) => res.json({ ok: true, inbox: inboxDir, hostName: process.env.C360_HOST || null }));
+  // Collector schedule status. POST /api/collect runs one now (no sign-in yet; requestGuard blocks cross-site calls).
+  app.get('/api/collect', (req, res) => res.json(scheduler ? scheduler.state : { enabled: false }));
+  app.post('/api/collect', async (req, res, next) => {
+    if (!scheduler) return res.status(404).json({ error: 'collector schedule not enabled' });
+    try { res.json(await scheduler.collect('manual')); } catch (err) { next(err); }
+  });
+  // Revocation proofs (CRL/OCSP results) survive restarts in <tests>/revocation-proofs.json. Read-only evidence only.
+  const proofFile = path.join(proofsDir, 'revocation-proofs.json');
+  let proofs = {};
+  try { proofs = JSON.parse(readFileSync(proofFile, 'utf8')); } catch { proofs = {}; }
+  const revocations = inv => matchRevocations(inv.requests || [], inv, proofs);
+  app.get('/api/inventory', async (req, res, next) => {
+    try {
+      const { inv: built, rejected } = await inventory();
+      const rev = revocations(built);
+      const inv = { ...built, revocations: rev, summary: { ...built.summary, revocations: Object.fromEntries(STAGES.map(s => [s, rev.filter(r => r.stage === s).length])) } };
+      // DER stays server-side unless asked for one certificate; it keeps the list payload small.
+      const certificates = inv.certificates.map(({ der, ...c }) => ({ ...c, hasDer: Boolean(der) }));
+      const discovery = { ...discoveryConfig(), collectMinutes: scheduler?.state?.enabled ? scheduler.state.minutes : null };
+      res.json({ ...inv, certificates, rejected, discovery });
+    } catch (err) { next(err); }
+  });
+  // ---- Closed-loop renewal (CSR relay; see server/renewals.mjs). c360 never makes keys and never contacts a CA. ----
+  // renewal.hostRepo: the c360 folder on the Docker host, as the person types it there (default: the current folder).
+  const withCommands = r => ({ ...r, submit: submitCommands(r, renewalConfig(), renewalConfig().hostRepo), defender: defenderCommands(r, renewalConfig().hostRepo) });
+  const fail = (res, err, next) => (err.status ? res.status(err.status).json({ error: err.message }) : next(err));
+  // The renewal token (manual command) or, from a renewal agent, { agent } once its key checks out and it is Trusted.
+  const agentOf = req => (req.get('x-c360-agent') ? agents.authenticate(String(req.get('x-c360-agent')), String(req.get('x-c360-agent-key') || '')) : null);
+  const tokenOf = req => {
+    if (!req.get('x-c360-agent')) return String(req.get('x-c360-token') || '');
+    const a = agentOf(req);
+    return a && a.status === 'Trusted' ? { agent: a.computer } : '';
+  };
+  // ---- Renewal agents (scheduled task on each target computer; see server/agents.mjs) ----
+  app.get('/api/agents', (req, res) => res.json({ agents: agents.list() }));
+  app.post('/api/agents/register', (req, res, next) => {
+    try { res.status(201).json(agents.register({ computer: req.body?.computer, key: req.get('x-c360-agent-key') || req.body?.key, version: req.body?.version })); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/agents/:computer/trust', (req, res, next) => {
+    if (req.get('x-c360-request') !== '1') return res.status(403).json({ error: 'only the dashboard can trust an agent' });
+    try { res.json(agents.trust(req.params.computer)); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/agents/:computer/remove', (req, res, next) => {
+    if (req.get('x-c360-request') !== '1') return res.status(403).json({ error: 'only the dashboard can remove an agent' });
+    try { res.json(agents.remove(req.params.computer)); } catch (err) { fail(res, err, next); }
+  });
+  app.get('/api/agent/status', (req, res) => {
+    const a = agentOf(req);
+    return a ? res.json({ computer: a.computer, status: a.status }) : res.status(403).json({ error: 'unknown agent or wrong key; run Request-C360Renewal.ps1 -Install again' });
+  });
+  app.get('/api/agent/renewals', (req, res) => {
+    const a = agentOf(req);
+    if (!a) return res.status(403).json({ error: 'unknown agent or wrong key; run Request-C360Renewal.ps1 -Install again' });
+    if (a.status !== 'Trusted') return res.status(403).json({ error: `agent ${a.computer} is ${a.status}: press Trust for it on the c360 Renewals page` });
+    res.json({ computer: a.computer, renewals: renewals.forAgent(a.computer) });
+  });
+  app.post('/api/renewals/:id/dispatch', (req, res, next) => {
+    if (req.get('x-c360-request') !== '1') return res.status(403).json({ error: 'missing X-C360-Request' });
+    try { res.json(renewals.noteDispatch(req.params.id, req.body || {})); } catch (err) { fail(res, err, next); }
+  });
+  app.get('/api/renewals', (req, res) => res.json({ serverUrl: renewalConfig().serverUrl || null, agentScript: renewalConfig().agentScript || null, renewals: renewals.list().map(withCommands) }));
+  app.post('/api/renewals', async (req, res, next) => {
+    try {
+      const c = (await inventory()).inv.certificates.find(x => x.id === req.body?.certificateId);
+      if (!c) return res.status(404).json({ error: 'certificate not found' });
+      if (c.isCA) return res.status(400).json({ error: 'CA certificates are not renewed this way' });
+      const { renewal, token } = renewals.create(c, { target: req.body.target, keyStore: req.body.keyStore || 'machine' });
+      res.status(201).json({ renewal: withCommands(renewal), token });
+    } catch (err) { fail(res, err, next); }
+  });
+  // Called by tools/Request-C360Renewal.ps1 on the target computer, with the token in X-C360-Token.
+  app.get('/api/renewals/:id/request', (req, res) => {
+    const r = renewals.request(req.params.id, tokenOf(req));
+    return r ? res.json(r) : res.status(403).json({ error: 'unknown renewal or wrong token' });
+  });
+  app.post('/api/renewals/:id/csr', (req, res, next) => {
+    try { res.json(withCommands(renewals.acceptCsr(req.params.id, tokenOf(req), req.body?.csr))); } catch (err) { fail(res, err, next); }
+  });
+  app.get('/api/renewals/:id/certificate', (req, res) => {
+    const p = renewals.certificatePem(req.params.id, tokenOf(req));
+    if (p === null) return res.status(403).json({ error: 'unknown renewal or wrong token' });
+    if (!p) return res.status(202).json({ status: 'waiting for issuance' });
+    res.type('application/x-pem-file').send(p);
+  });
+  // The issuing CA chain of the issued certificate (public CA certificates c360 already holds), for the target computer.
+  app.get('/api/renewals/:id/chain', async (req, res, next) => {
+    try {
+      const x = renewals.issuedCert(req.params.id, tokenOf(req));
+      if (x === null) return res.status(403).json({ error: 'unknown renewal or wrong token' });
+      if (!x) return res.status(409).json({ error: 'not issued yet' });
+      const cas = [...renewals.chainDers(req.params.id), ...(await inventory()).inv.certificates.filter(c => c.isCA && c.der).map(c => c.der)];
+      res.json({ chain: caChain(x, cas) });
+    } catch (err) { next(err); }
+  });
+  app.post('/api/renewals/:id/cancel', (req, res, next) => {
+    try { res.json(renewals.cancel(req.params.id)); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/renewals/:id/installed', (req, res, next) => {
+    try { res.json(renewals.markInstalled(req.params.id, tokenOf(req), req.body || {})); } catch (err) { fail(res, err, next); }
+  });
+
+  app.get('/api/certificates/:id/pem', async (req, res, next) => {
+    try {
+      const c = (await inventory()).inv.certificates.find(x => x.id === req.params.id);
+      if (!c || !c.der) return res.status(404).json({ error: 'not found or no DER for this certificate' });
+      const body = c.der.match(/.{1,64}/g).join('\n');
+      res.type('application/x-pem-file').attachment(`${(c.commonName || 'certificate').replace(/[^\w.-]/g, '_')}.pem`)
+        .send(`-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`);
+    } catch (err) { next(err); }
+  });
+  // Proof for one ServiceNow revocation request: runs the read-only CRL + OCSP certificate test on its certificate.
+  app.post('/api/revocations/:sysId/prove', async (req, res, next) => {
+    try {
+      if (!/^[0-9a-f]{32}$/.test(req.params.sysId)) return res.status(400).json({ error: 'bad request id' });
+      const { inv } = await inventory();
+      const r = revocations(inv).find(x => x.sysId === req.params.sysId);
+      if (!r) return res.status(404).json({ error: 'request not found' });
+      const c = r.certificateId ? inv.certificates.find(x => x.id === r.certificateId) : null;
+      if (!c) return res.status(422).json({ error: 'no certificate in the inventory has this serial number' });
+      if (!c.der) return res.status(422).json({ error: 'c360 has only parsed fields for this certificate (no DER), so there are no CRL/OCSP URLs to check. The CA record is the proof.' });
+      const pool = inv.certificates.filter(x => x.der && x.isCA).map(x => { try { return certInfo(x.der); } catch { return null; } }).filter(Boolean);
+      const proof = proofFromTest(await testCertificate(c.der, 'full', { pool, fetchImpl, now: now(), name: (c.commonName || 'certificate').replace(/[^\w.-]/g, '_') }));
+      proofs[r.sysId] = proof;
+      try { mkdirSync(proofsDir, { recursive: true }); writeFileSync(proofFile, JSON.stringify(proofs)); } catch { /* kept in memory */ }
+      res.json({ sysId: r.sysId, proof, stage: revocations(inv).find(x => x.sysId === r.sysId).stage });
+    } catch (err) { next(err); }
+  });
+  // ---- Tests (read-only synthetic transactions) ----
+  app.get('/api/tests/scripts', async (req, res) => res.json({ scripts: Object.entries(SCRIPTS).map(([id, s]) => ({ id, name: s.name, host: Boolean(s.host) })),
+    hostName: process.env.C360_HOST || null, hostRunner: { lastSeen: await hostQueue.heartbeat(), pending: await hostQueue.pending() } }));
+  app.post('/api/tests/certificate/:id', async (req, res, next) => {
+    try {
+      const { inv } = await inventory();
+      const c = inv.certificates.find(x => x.id === req.params.id);
+      if (!c) return res.status(404).json({ error: 'certificate not found' });
+      if (!c.der) return res.status(422).json({ error: 'c360 only has parsed fields for this certificate (no DER), so its CRL/AIA/OCSP URLs are unknown. Certificates from the luna, ct, file and windows collectors carry DER.' });
+      const scriptId = SCRIPTS[req.body?.script] ? req.body.script : 'full';
+      const pool = inv.certificates.filter(x => x.der && x.isCA).map(x => { try { return certInfo(x.der); } catch { return null; } }).filter(Boolean);
+      const result = await testCertificate(c.der, scriptId, { pool, fetchImpl, now: now(), name: (c.commonName || 'certificate').replace(/[^\w.-]/g, '_') });
+      if (SCRIPTS[scriptId].host) {
+        result.host = await hostQueue.submit({ type: 'certificate', certificateId: c.id, name: c.commonName || c.subject, chain: result.chainPem });
+      }
+      res.json(result);
+    } catch (err) { next(err); }
+  });
+  app.post('/api/tests/issuer/:kind', async (req, res, next) => {
+    try {
+      if (!['adcs', 'openbao', 'letsencrypt'].includes(req.params.kind)) return res.status(404).json({ error: 'unknown issuer' });
+      const { inv } = await inventory();
+      res.json(await testIssuer(req.params.kind, inv, tests(), { fetchImpl, now: now() }));
+    } catch (err) { next(err); }
+  });
+  app.get('/api/tests/host/:id', async (req, res) => {
+    const r = await hostQueue.result(req.params.id);
+    if (!r) return res.status(404).json({ error: 'no such request' });
+    res.json(r);
+  });
+  app.use(express.static(path.join(root, 'public'), { index: 'index.html' }));
+  app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: 'internal error' }); });
+  return app;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const scheduler = createScheduler({ root });
+  scheduler.start();
+  createApp({ scheduler }).listen(port, host, () => console.log(`c360 on http://${host === '127.0.0.1' ? 'localhost' : host}:${port}  (inbox: ${inbox})`));
+}

@@ -1,0 +1,19 @@
+node_modules/
+data/
+.env
+*.env
+collectors/c360.config.json
+# Never commit keys or HSM client material
+*.pfx
+*.p12
+*.key
+*key.pem
+crystoki*.ini
+**/dpod/**
+*.log
+
+# Site-specific settings (see .env.sample and config/*.sample.json)
+config/*.json
+!config/*.sample.json
+local/
+demo-inbox/
