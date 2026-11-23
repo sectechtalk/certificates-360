@@ -12,6 +12,8 @@ certificate lifecycle, including someone who has just been told "you own certifi
 
 *All screenshots are rendered locally from a fictional demo inbox (`tools/make-demo-inbox.mjs`, contoso.example names).*
 
+**Live demo:** https://certificates-360.sectechtalk.com (read only, fictional data, rebuilt daily; see "Public demo site" below).
+
 ## What c360 changes, and what it never does
 - **Looking never changes anything.** Every Inventory and Tests page is read-only. Collectors only read; tests only
   download CRLs and issuer certificates and send OCSP requests.
@@ -21,6 +23,10 @@ certificate lifecycle, including someone who has just been told "you own certifi
   the CSR to the CA stays a person's step.
 
 ## Pages
+Every page opens with **About this page**: what you are looking at, how to use it, worked examples and why the page
+exists, written for someone who has just been handed certificate management. Every button shows it is working: a
+button that waits on the server shows a spinner and its own wording ("Refreshing…"), cannot be pressed twice, and
+puts any error next to itself, and the status line at the top names what is running.
 
 ### New hire (start page)
 - What needs you today (expiring certificates, open revocation requests, BAD grades, shadow certificates, failing
@@ -48,7 +54,9 @@ certificate lifecycle, including someone who has just been told "you own certifi
 - **Secrets**: every secret c360 can see, with where it lives, when it expires or last changed, and how to rotate it:
   SecretManagement vaults and secret files on the Docker host, Azure Key Vault, and Entra app registration credentials.
   Names, locations and dates only: no secret value is ever read, sent or shown.
-- **Collectors**: each data source, grouped, with when it last ran, on which computer, what it returned, and errors.
+- **Collectors**: each data source, grouped, with when it last ran, on which computer, what it returned, and errors in
+  plain words (for example a Key Vault that does not exist yet, or a ServiceNow instance that is still waking up and
+  is retried before it counts as a failure). The page ends with a guide to adding a new collector.
 - Every grid has spreadsheet-style column menus (sort, text search, checkbox filters). Windows device certificates
   (Entra device registration, Intune MDM) renew themselves and are hidden by default.
 
@@ -151,8 +159,12 @@ certificate lifecycle, including someone who has just been told "you own certifi
   or SSH. Defender Live Response is Microsoft's own channel to onboarded devices.
 - **Renewal agents are trusted by hand.** A new or reinstalled agent opens nothing until someone presses Trust, and a
   trusted agent sees only its own computer's renewals.
+- **Sign-in with MFA, on by default.** Every page and API needs a Microsoft Entra ID sign-in that used multifactor
+  authentication, by a member of one group, in your tenant. Until that is set up c360 shows nothing (fail closed).
+  See [Sign-in](#sign-in-entra-id-with-mfa).
+- **Read-only mode.** `C360_READONLY=1` answers only GET and HEAD; the public demo uses it.
 - **Local by default.** The dashboard binds to 127.0.0.1. LAN access is an explicit `.env` setting, meant to be paired
-  with a firewall rule limited to the local subnet. **There is no sign-in yet, so don't expose it beyond your LAN.**
+  with a firewall rule limited to the local subnet, and with https so people can sign in by the LAN address.
 - Strict Content-Security-Policy (`default-src 'self'`), no inline scripts, `frame-ancestors 'none'`. The container
   runs as the non-root `node` user.
 
@@ -173,6 +185,80 @@ $env:C360_INBOX = "$PWD\demo-inbox"; $env:C360_HOST = 'HOST01'; npm start   # ht
 Check: `Invoke-RestMethod http://localhost:3360/api/health` returns `ok : True` and host `HOST01`. The demo runs no
 collectors, so nothing is read from your network.
 
+The demo is the only setup without sign-in (`C360_AUTH=demo` in `compose.demo.yaml`, accepted only together with the
+fictional data); a banner on every page says so.
+
+### Public demo site (GitHub Pages)
+The live demo is static files, not a running c360: `tools/build-static-demo.mjs` builds the fictional demo inbox, asks
+an in-process c360 (read only) for every answer the dashboard reads, and writes those answers next to the `public/`
+files. `.github/workflows/pages.yml` runs it on every push and daily (so "days left" stays current) and publishes it
+with GitHub Pages. There is no server, no collector, no secret and no connection to any real network behind it, and
+every button that would change something answers "read-only public demo".
+- Try the build: `npm ci; node tools/build-static-demo.mjs _site`, then serve `_site` with any static web server.
+- Read-only mode also works for a running container: `C360_READONLY=1` (with `C360_DEMO=1`, `C360_AUTH=demo`) answers
+  only GET and HEAD.
+- In a fork: Settings > Pages > Source: GitHub Actions, and change the repository name in the `if:` line of
+  `pages.yml`. GitHub pauses scheduled workflows after 60 days without a commit; Actions > pages > Enable resumes it.
+
+### Sign-in (Entra ID with MFA)
+c360 signs people in with Microsoft Entra ID (OpenID Connect) and lets them in only when all of this is true:
+- the ID token is signed by your tenant and issued to your c360 app (`C360_AUTH_TENANT_ID`, `C360_AUTH_CLIENT_ID`);
+- the sign-in used **multifactor authentication**: the token's `amr` claim contains `mfa`. A Conditional Access
+  policy asks for the second factor; c360's own check refuses a sign-in without one even if that policy is off;
+- the person is in the c360 group (`C360_AUTH_GROUP_ID`), and the enterprise app has "Assignment required" on.
+
+There is no client secret: Entra posts the ID token to `/auth/callback` (form_post) and c360 checks it against the
+tenant's published signing keys. A signed, HttpOnly session cookie lasts 8 hours (`C360_SESSION_HOURS`). Machine
+callers keep their own credentials (renewal agents, one-time renewal tokens). The c360 tools on the Docker host
+(`Submit-C360Renewal.ps1`, `Invoke-C360Defender.ps1`) send the key c360 writes to `data/csr/host-tools.key` on first
+start. `/api/health` answers only `ok`.
+
+Set it up in your own tenant, on the Docker host, in PowerShell 7 (Global Administrator, or Application Administrator
+plus Conditional Access Administrator):
+```powershell
+pwsh -File .\tools\Register-C360SignIn.ps1 -PublicUrl https://c360.contoso.example:3443           # check only
+pwsh -File .\tools\Register-C360SignIn.ps1 -PublicUrl https://c360.contoso.example:3443 -Apply    # app, group, CA policy, .env
+docker compose up -d
+pwsh -File .\tools\Register-C360SignIn.ps1 -PublicUrl https://c360.contoso.example:3443           # all PASS
+```
+It creates the app registration "Certificates 360 sign-in" (ID tokens, `amr` optional claim, groups claim, admin
+consent for openid and profile), the security group `c360-users` with you in it, the Conditional Access policy
+"C360 - Require MFA", and writes `C360_AUTH`, `C360_AUTH_TENANT_ID`, `C360_AUTH_CLIENT_ID`, `C360_AUTH_GROUP_ID` and
+`C360_PUBLIC_URL` into `.env` (none of them is a secret). Without Entra ID P1 it skips the policy and the group
+assignment with a warning; c360 still refuses any sign-in without MFA.
+
+**https is required beyond localhost.** Microsoft returns a sign-in only to an `https://` address, or to
+`http://localhost`. Without `-PublicUrl`, sign-in works at http://localhost:3360 on the Docker host only. To sign in
+from other computers, put `cert.pem` (certificate plus chain) and `key.pem` in `C360_TLS_DIR` (default `local/tls`):
+c360 then also serves https on port 3443 (`C360_HTTPS_PORT`). Use a certificate whose name or IP address matches
+`C360_PUBLIC_URL`, from a CA those computers trust. Plain http on 3360 stays for renewal agents and the host tools; a
+browser that opens it is sent to `C360_PUBLIC_URL`, and the session cookie never travels over http.
+
+The simplest trusted certificate for that is Let's Encrypt on a name in your own DNS zone that points at the Docker
+host's LAN address. `tools/Invoke-C360LanTls.ps1` does it in one go (GoDaddy DNS API, DNS-01, so c360 is never
+reachable from the internet): A record, certificate, `cert.pem`/`key.pem` in `C360_TLS_DIR`, and a daily renewal
+task. c360 starts https within a minute of the certificate arriving and loads renewed certificates without a restart.
+```powershell
+pwsh -File .\tools\Invoke-C360LanTls.ps1 -HostName c360.example.com -Address 192.0.2.10           # checks only
+pwsh -File .\tools\Invoke-C360LanTls.ps1 -HostName c360.example.com -Address 192.0.2.10 -Apply    # DNS, certificate, task
+pwsh -File .\tools\Register-C360SignIn.ps1 -PublicUrl https://c360.example.com:3443 -Apply
+```
+Later, `-CheckOnly` prints PASS/FAIL lines only. To move c360 to another name, run `-Apply` again with the new
+`-HostName`: once the new certificate works it deletes the old name's A record (only while it still points at the
+same address) and its order, and saves the new name for the renewal task. Then drop the old sign-in address:
+```powershell
+pwsh -File .\tools\Invoke-C360LanTls.ps1 -CheckOnly
+pwsh -File .\tools\Invoke-C360LanTls.ps1 -HostName c360-lan.example.com -Apply
+pwsh -File .\tools\Register-C360SignIn.ps1 -PublicUrl https://c360-lan.example.com:3443 -RemoveUrl https://c360.example.com:3443 -Apply
+```
+The A record is public DNS: the name and the private address are visible to anyone who looks them up. Some routers
+drop public names that resolve to private addresses (DNS rebinding protection); allow your zone there if the name
+does not resolve on the LAN.
+
+Modes (`C360_AUTH`): `entra` (default), `demo` (demo data only), `none` (no sign-in, answers loopback and private
+addresses only, for a lab on a trusted LAN; a banner on every page says so). Anything else, or `entra` with a missing
+ID, refuses every page.
+
 ### Run with Docker (Windows host, Docker Desktop)
 The full setup (`compose.yaml`) expects a Thales Luna partition: `Initialize-C360Host.ps1 -Apply` stops unless your
 SecretManagement vault holds `luna-co-pin`, and `docker compose up` needs the secret files it writes.
@@ -183,8 +269,14 @@ pwsh -NoProfile -File scripts\Initialize-C360Host.ps1                       # dr
 pwsh -NoProfile -File scripts\Initialize-C360Host.ps1 -Apply                # secret files, Windows tasks, data folders
 docker compose up -d --build
 ```
-Check: `docker ps --filter name=c360` shows **healthy** and http://localhost:3360 opens. Run the collectors now with
-`Invoke-RestMethod -Method Post http://localhost:3360/api/collect -Headers @{ 'X-C360-Request' = '1' }`.
+Then set up [sign-in](#sign-in-entra-id-with-mfa) (`tools/Register-C360SignIn.ps1 -Apply`, then `docker compose up -d`).
+Check: `docker ps --filter name=c360` shows **healthy**, and http://localhost:3360 asks you to sign in. Collectors run
+every hour (`C360_COLLECT_MINUTES`).
+
+**Keep it running.** `compose.yaml` sets `restart: unless-stopped` and the image has a health check, so c360 comes
+back whenever Docker starts. On a Windows host with Docker Desktop, turn on "Start Docker Desktop when you sign in"
+and make sure the account that runs it signs in after a restart (or c360 stays down until someone does). To update:
+`git pull`, then `docker compose up -d --build`, then check that `docker ps --filter name=c360` shows **healthy**.
 
 Site-specific values never live in the code: `.env` and `config/c360.container.json` hold them and are never
 committed. The `renewal` block of the container config sets what the Renewals page tells people to run: `serverUrl`
@@ -196,6 +288,23 @@ Let's Encrypt from the container (interactive DNS-01, staging first; the private
 docker exec -it c360 pwsh /app/tools/New-C360LetsEncryptCert.ps1 -CsrPath /data/csr/<name>.csr
 docker exec -it c360 pwsh /app/tools/New-C360LetsEncryptCert.ps1 -CsrPath /data/csr/<name>.csr -Production
 ```
+
+### Let's Encrypt for public web apps on Azure Container Apps
+`tools/Invoke-C360PublicTls.ps1` runs on the Docker host and gives each public app a Let's Encrypt certificate that
+renews itself: DNS-01 through the GoDaddy DNS API (Posh-ACME), PFX uploaded to the Container Apps environment and
+bound to the host name, then a daily scheduled task renews, rebinds and removes the old copy. GoDaddy access is a Classic key/secret by default (stored with its date, warned after a
+year), or with `-UsePat` a Personal Access Token limited to `domains.domain:read` and `domains.dns:update` (Posh-ACME
+4.34+ `GoDaddyV3` plugin), stored with its expiry date so the Secrets page shows when to replace it. The certificates land in
+the Posh-ACME folder c360 already reads, so they appear on the Expiry page. Azure access for renewals is its own app
+registration with a custom role that can only upload certificates and bind host names; its secret and the GoDaddy key
+live in the SecretManagement vault.
+```powershell
+pwsh -File .\tools\Invoke-C360PublicTls.ps1 -Hosts 'app.example.com=my-container-app'          # checks, changes nothing
+pwsh -File .\tools\Invoke-C360PublicTls.ps1 -Hosts 'app.example.com=my-container-app' -Apply   # DNS, certificate, bind, task
+pwsh -File .\tools\Invoke-C360PublicTls.ps1 -CheckOnly                                         # later: PASS/FAIL only
+```
+An app that is not deployed to Azure yet is reported as SKIP; `host.name=hold` keeps a name on the list without
+publishing anything (for an app that has no sign-in yet). Run `-Apply` again when either changes.
 
 ### Renewal agent on a target computer
 In an elevated Windows PowerShell on the target computer (5.1 or 7):
@@ -219,19 +328,25 @@ or `New-C360LetsEncryptCert.ps1` in the container for Let's Encrypt.
 ```powershell
 npm ci; npm test; npm run check
 ```
+CI runs the same on every pull request, plus a parse of every PowerShell script, the public-export scrub gate
+(`tools/Export-C360Public.ps1` dry run), a demo container smoke test, a dependency audit and a secret scan.
 Unit tests cover certificate parsing, key linking, merging, posture grades, CRL and OCSP parsing against a generated
 test PKI (`tests/fixtures/pki/make-pki-fixtures.sh`, no private keys kept), renewals and agent trust, revocation
-matching, secrets, the troubleshooting map and the test API.
+matching, secrets, the troubleshooting map, the test API, sign-in (token checks, MFA, group, fail closed), https certificate reload,
+the read-only public demo, the page guides, and that every button uses the busy feedback (`tests/busy.test.mjs`).
 
 ## Status and roadmap
 - Live: New hire, Expiry, Posture, Issued, HSM, Allocations, Discovery (CT shadow certificates and TLS sweep), Secrets,
   Collectors, Renewals (agent, Defender Live Response, manual), Revocations (read-only ServiceNow), Certificate and
-  Issuer tests, Troubleshooting, Windows host runner, Let's Encrypt from the container.
-- Next: native read-only collectors for AD CS, orphan TPM keys (no
-  certificate), Luna public-key export so HSM keys link without hints.
-- Later: Entra sign-in with app roles before anything listens beyond the LAN, then an approval step so CA submission
-  can be automated, other computers posting envelopes over HTTPS, expiry alerts into ServiceNow, ticket-driven
-  revocation.
+  Issuer tests, Troubleshooting, Windows host runner, "About this page" guides, busy feedback on every button.
+- Live: Entra ID sign-in with MFA (on by default, fail closed); https on the LAN with a Let's Encrypt certificate that
+  renews and reloads by itself; Let's Encrypt from the container; Let's Encrypt for public Azure Container Apps with
+  automatic renewal.
+- Public demo site: a read-only static build on GitHub Pages with fictional data (see "Public demo site" above).
+- Next: native read-only collectors for AD CS, orphan TPM keys (no certificate), Luna public-key export so HSM keys
+  link without hints.
+- Later: an approval step so CA submission can be automated, other computers posting envelopes over HTTPS, expiry
+  alerts into ServiceNow, ticket-driven revocation.
 
 ## License
 [MIT](LICENSE).

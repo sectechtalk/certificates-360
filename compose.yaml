@@ -10,8 +10,10 @@ services:
     restart: unless-stopped
     ports:
       # 127.0.0.1 = this PC only. Set C360_PUBLISH_IP=0.0.0.0 in .env to reach it from other PCs on the LAN
-      # (no sign-in yet: pair it with a firewall rule limited to the local subnet).
+      # (pair it with a firewall rule limited to the local subnet). Agents and host tools keep using http on 3360.
       - "${C360_PUBLISH_IP:-127.0.0.1}:3360:3360"
+      # https (only when C360_TLS_DIR holds cert.pem + key.pem): the address people sign in at from other computers.
+      - "${C360_PUBLISH_IP:-127.0.0.1}:3443:3443"
     # A lab CA may publish CRL/AIA under a name only the lab's own DNS knows. LAB_PKI_HOST / LAB_PKI_IP map it for
     # the container; unset, the name points nowhere and the AD CS test reports that.
     extra_hosts:
@@ -27,6 +29,15 @@ services:
       # Azure Key Vaults whose secret/key/certificate NAMES the keyvault collector lists (comma-separated; empty = off).
       # Same sign-in as the entra collector; the app needs "Key Vault Reader" (or a List-only access policy) on each vault.
       C360_KEYVAULTS: ${C360_KEYVAULTS:-}
+      # Sign-in (Entra ID with MFA) is required. tools/Register-C360SignIn.ps1 -Apply registers the app in your tenant
+      # and writes these four lines into .env. None of them is a secret. Missing = c360 shows nothing (fail closed).
+      C360_AUTH: ${C360_AUTH:-entra}
+      C360_AUTH_TENANT_ID: ${C360_AUTH_TENANT_ID:-}
+      C360_AUTH_CLIENT_ID: ${C360_AUTH_CLIENT_ID:-}
+      C360_AUTH_GROUP_ID: ${C360_AUTH_GROUP_ID:-}
+      # The https address people open c360 by (Microsoft returns sign-ins only to https, or http://localhost).
+      # Empty = sign-in works only at http://localhost:3360 on the Docker host itself.
+      C360_PUBLIC_URL: ${C360_PUBLIC_URL:-}
     secrets:
       - luna_co_pin
       - f360_client_secret
@@ -38,6 +49,7 @@ services:
       - ${C360_LUNA_CLIENT_DIR:-./local/luna-client}:/opt/luna-src:ro       # Thales DPoD Linux client (holds client secret)
       - ${C360_POSH_ACME_DIR:-./local/posh-acme}:/data/posh-acme            # Let's Encrypt state (ACME account keys)
       - ${C360_LAB_INVENTORY_DIR:-./local/lab-inventory}:/mnt/lab-inventory:ro   # lab inventory (AD CS, EJBCA, OpenBao, ...)
+      - ${C360_TLS_DIR:-./local/tls}:/run/c360-tls:ro                       # cert.pem + key.pem = c360 also serves https on 3443 (sign-in by LAN address)
 secrets:
   luna_co_pin:
     file: ${C360_LUNA_PIN_FILE:-./local/secrets/luna-co-pin}                # written by Initialize-C360Host.ps1, ACL: you only

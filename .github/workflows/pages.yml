@@ -1,0 +1,43 @@
+# Public demo site on GitHub Pages: the dashboard with the fictional contoso.example data, as static files
+# (tools/build-static-demo.mjs). No server, no collectors, no secrets; every button that would change something says
+# "read-only public demo". Runs only in the public repo. Rebuilt daily so the "days left" figures stay current.
+# One-time setup in the public repo: Settings > Pages > Source: GitHub Actions, then a custom domain if wanted.
+name: pages
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'sectechtalk/certificates-360'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --omit=dev
+      - run: node tools/build-static-demo.mjs _site
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

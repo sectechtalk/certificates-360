@@ -28,7 +28,17 @@ async function listAll(fetchImpl, vault, collection, token) {
   let url = `${base}${collection}?api-version=${API}&maxresults=25`;
   const items = [];
   for (let page = 0; url && page < 200; page++) {
-    const res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+    let res;
+    try { res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } }); }
+    catch (e) {
+      const code = e?.cause?.code || e?.code || '';
+      // A vault that does not exist (not created yet, deleted, or misspelt) has no DNS name: one clear line, not "fetch failed".
+      const err = new Error(code === 'ENOTFOUND' || code === 'EAI_AGAIN'
+        ? `Key Vault ${vault}: ${vault}.vault.azure.net does not resolve: the vault does not exist yet (or the name in C360_KEYVAULTS is wrong)`
+        : `Key Vault ${vault} ${collection}: network error ${code || String(e?.message || e)}`.trim());
+      err.status = code === 'ENOTFOUND' ? 404 : 0;
+      throw err;
+    }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       const said = String(body?.error?.message || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200);

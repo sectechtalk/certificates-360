@@ -1,6 +1,6 @@
 // Collapsible rail sections, shared by every 360 app: copy this file unchanged. Each .nav-label (a native button) heads
 // the nav items that follow it until the next label. Which sections are closed is remembered per app under `key`.
-export const NAV_COLLAPSE_KEY = 'e360.nav.collapsed';
+export const NAV_COLLAPSE_KEY = 'e360.nav.collapsed'; // gitleaks:allow (a localStorage key name, not a credential)
 
 export function readCollapsed(storage, key = NAV_COLLAPSE_KEY) {
   try {

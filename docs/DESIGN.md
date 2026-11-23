@@ -39,6 +39,27 @@ terms they will hear tied to the page that shows them, and what c360 does not do
 (`today`, `estate`) are in `public/newhire.js`; `tests/newhire.test.mjs` keeps every link pointing at a real page and
 the text free of site details.
 
+## About this page
+
+Every page opens with a collapsible "About this page" box (`#guide`, above the tiles): what you are looking at, how
+to use it, worked examples and why the page exists, for the same reader as New hire. Open by default; closing it is
+remembered per page in the browser (`c360.guide.closed`). Discovery's box also holds "How discovery works here",
+built from the live ct and tlsscan settings. Collectors adds a Health column (OK, Late after 26 hours, Problem) and a
+collapsible "Adding a new collector" guide (read-only access, credential, which computer, schedule, inbox format,
+failure and staleness, duplicates, testing) that the box links to. Content: `public/pageguide.js`;
+`tests/pageguide.test.mjs` requires a full guide for every page in the menu and keeps the text free of site details.
+
+## Busy feedback
+
+No button press may look like nothing happened. Buttons that wait on the server (Refresh, Prove, Trust, Remove,
+Renew, Cancel renewal, Run test, the issuer tests) go through `withBusy` in `public/busy.js`: the button is disabled,
+shows a spinner and its own wording ("Refreshing…", "Checking CRL and OCSP…", "Testing AD CS…"), carries
+`aria-busy`, and a failure appears as "Failed: reason" next to it. The context bar's status line (`#activity`) names
+the running action, and any server call slower than 300 ms shows "Loading…" there, so a new button is covered before
+it gets its own wording. Instant buttons (page links, tiles, sort, filters, Copy) show a pressed state and their result
+at once. Reduced motion keeps the wording and stops the spinner. `tests/busy.test.mjs` fails on a POST without
+`withBusy`.
+
 ## Expiry
 
 Left navigation → **Expiry**. Every certificate from every collector, soonest expiry first, in bands:

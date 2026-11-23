@@ -1,6 +1,10 @@
 // c360 server: serves the dashboard and the inventory built from the collector inbox.
-// Binds to 127.0.0.1 only. Sign-in (Entra, like e360) comes before it is ever exposed beyond this PC.
+// Sign-in (Entra ID with MFA, server/auth.mjs) is on by default and fails closed. HTTPS when a certificate is given.
 import express from 'express';
+import https from 'node:https';
+import { existsSync, statSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { createAuth, authConfig } from './auth.mjs';
 import { createCspReports, REPORT_ONLY_POLICY } from './csp-report.mjs';
 import { requestGuard, configuredHosts } from './request-guard.mjs';
 import path from 'node:path';
@@ -38,15 +42,65 @@ export function discoverySettings(cfg = {}) {
   };
 }
 
+// Reads cert.pem + key.pem and reloads them into a running https server when either file changes (renewal).
+// Polls file times instead of watching: file events do not cross a Docker Desktop bind mount reliably.
+export function createTlsReloader({ cert, key, read = f => readFileSync(f), stat = f => statSync(f), log = l => console.log(l) }) {
+  let seen = '';
+  const stamp = () => [cert, key].map(f => { const s = stat(f); return `${s.mtimeMs}:${s.size}`; }).join('|');
+  return {
+    load() { seen = stamp(); return { cert: read(cert), key: read(key) }; },
+    reloadIfChanged(server) {
+      let now;
+      try { now = stamp(); } catch { return false; }
+      if (now === seen) return false;
+      try {
+        const pair = { cert: read(cert), key: read(key) };
+        server.setSecureContext(pair);
+        seen = now;
+        log('c360: https certificate reloaded (cert.pem/key.pem changed)');
+        return true;
+      } catch (err) { log(`c360: new https certificate not loaded, keeping the old one: ${err.message}`); return false; }
+    },
+  };
+}
+
+// The key the c360 tools on the Docker host send as X-C360-Host-Key (see server/auth.mjs). Made on first use in the
+// CSR folder (data/csr on the host, which only the Docker host can read); never sent anywhere else or logged.
+export const READ_ONLY_MESSAGE = 'This is the read-only public demo with fictional data, so this button does nothing here. Run c360 yourself to try it: see the README.';
+
+const hostKeys = new Map();
+export function hostToolsKey(dir) {
+  if (hostKeys.has(dir)) return hostKeys.get(dir);
+  const file = path.join(dir, 'host-tools.key');
+  let key = '';
+  try { key = readFileSync(file, 'utf8').trim(); } catch { /* not made yet */ }
+  if (key.length < 32) {
+    key = randomBytes(32).toString('hex');
+    try { mkdirSync(dir, { recursive: true }); writeFileSync(file, key, { mode: 0o600 }); } catch { key = ''; }
+  }
+  hostKeys.set(dir, key);
+  return key;
+}
+
 export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler = null, fetchImpl = (...a) => fetch(...a),
   hostQueue = createHostQueue(testsDir), tests = testConfig, options = inventoryOptions, proofsDir = testsDir,
-  renewals = createRenewalStore(csrDir, { inboxDir, now }), agents = createAgentStore(csrDir, { now }), renewalConfig = () => siteConfig().renewal || {}, discoveryConfig = () => discoverySettings(siteConfig()) } = {}) {
+  renewals = createRenewalStore(csrDir, { inboxDir, now }), agents = createAgentStore(csrDir, { now }), renewalConfig = () => siteConfig().renewal || {}, discoveryConfig = () => discoverySettings(siteConfig()),
+  auth = createAuth({ config: authConfig(), fetchImpl, port, hostKey: () => hostToolsKey(csrDir) }),
+  readOnly = process.env.C360_READONLY === '1' } = {}) {
   const app = express();
+  app.locals.auth = auth;
+  // Read-only public demo (C360_READONLY=1, with the fictional demo data): only GET and HEAD are answered, so nobody
+  // on the internet can start a collection, a renewal, a test or anything else that changes or fetches something.
+  if (readOnly) {
+    app.use((req, res, next) => (req.method === 'GET' || req.method === 'HEAD' ? next()
+      : res.status(403).json({ error: READ_ONLY_MESSAGE })));
+  }
   // Trusted Types in report-only mode (Modern Web Guidance): the browser reports HTML/script sinks fed plain strings, blocking nothing.
   const cspReports = createCspReports();
   app.locals.cspReports = cspReports;
-  app.use(cspReports.router);
+  if (!readOnly) app.use(cspReports.router);
   app.use(express.json({ limit: '64kb' }));
+  app.use('/auth/callback', express.urlencoded({ extended: false, limit: '64kb' }));   // Entra posts the ID token here (form_post)
   // Parsing thousands of certificates on every request is wasteful: rebuild only when an inbox file changes
   // (or at most hourly, so day counts stay current).
   let cache = { key: null, at: 0, value: null };
@@ -58,15 +112,17 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
     return cache.value;
   }
   app.disable('x-powered-by');
-  // Host / Origin / custom-header guard (no sign-in yet): runs before every route except the CSP report collector.
-  app.use(requestGuard({ allowedHosts: () => configuredHosts({ serverUrl: renewalConfig().serverUrl }) }));
+  // Host / Origin / custom-header guard: runs before every route except the CSP report collector.
+  app.use(requestGuard({ allowedHosts: () => configuredHosts({ serverUrl: renewalConfig().serverUrl, publicUrl: auth.config.publicUrl }) }));
   app.use((req, res, next) => {
     res.set({ 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
       'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store',
-      'Content-Security-Policy-Report-Only': REPORT_ONLY_POLICY });
+      ...(readOnly ? {} : { 'Content-Security-Policy-Report-Only': REPORT_ONLY_POLICY }) });
     next();
   });
-  app.get('/api/health', (req, res) => res.json({ ok: true, inbox: inboxDir, hostName: process.env.C360_HOST || null }));
+  // Sign-in: every page and API below needs a signed-in person with MFA (or demo/none mode). See server/auth.mjs.
+  app.use(auth.router);
+  app.get('/api/health', (req, res) => res.json(auth.showDetails(req) ? { ok: true, inbox: inboxDir, hostName: process.env.C360_HOST || null, ...(readOnly ? { readOnly: true } : {}) } : { ok: true }));
   // Collector schedule status. POST /api/collect runs one now (no sign-in yet; requestGuard blocks cross-site calls).
   app.get('/api/collect', (req, res) => res.json(scheduler ? scheduler.state : { enabled: false }));
   app.post('/api/collect', async (req, res, next) => {
@@ -232,5 +288,28 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const scheduler = createScheduler({ root });
   scheduler.start();
-  createApp({ scheduler }).listen(port, host, () => console.log(`c360 on http://${host === '127.0.0.1' ? 'localhost' : host}:${port}  (inbox: ${inbox})`));
+  hostToolsKey(csrDir);   // make data/csr/host-tools.key now, so the host tools find it before the first request
+  const app = createApp({ scheduler });
+  const shown = host === '127.0.0.1' ? 'localhost' : host;
+  app.listen(port, host, () => console.log(`c360 on http://${shown}:${port}  (inbox: ${inbox})`));
+  // HTTPS as well when a certificate and key are mounted (PEM files in C360_TLS_DIR: cert.pem with the chain, key.pem).
+  // Microsoft sign-in returns only to https:// addresses (or http://localhost). Plain http stays for agents and tools.
+  const tlsDir = process.env.C360_TLS_DIR || path.join(root, 'local', 'tls');
+  const cert = path.join(tlsDir, 'cert.pem'), key = path.join(tlsDir, 'key.pem');
+  const httpsPort = Number(process.env.C360_HTTPS_PORT || 3443);
+  let httpsServer = null;
+  const tls = createTlsReloader({ cert, key });
+  const startHttps = () => {
+    if (httpsServer || !(existsSync(cert) && existsSync(key))) return;
+    try {
+      const srv = https.createServer({ ...tls.load(), minVersion: 'TLSv1.2' }, app);
+      // A listen failure (port taken, ...) is reported and retried a minute later instead of stopping c360.
+      srv.on('error', err => { console.log(`c360: https on port ${httpsPort} failed: ${err.message}`); if (httpsServer === srv) httpsServer = null; });
+      httpsServer = srv.listen(httpsPort, host, () => console.log(`c360 on https://${shown}:${httpsPort}  (certificate from ${tlsDir})`));
+    } catch (err) { httpsServer = null; console.log(`c360: https not started (cert.pem/key.pem in ${tlsDir}): ${err.message}`); }
+  };
+  startHttps();
+  // A certificate added later starts https within a minute; a renewed one (Let's Encrypt, about every 60 days) is
+  // loaded into the running server. No restart needed for either.
+  setInterval(() => (httpsServer ? tls.reloadIfChanged(httpsServer) : startHttps()), 60_000).unref();
 }

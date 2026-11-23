@@ -1,0 +1,290 @@
+// "About this page": the explanation at the top of every c360 page. What you are looking at, how to use it, worked
+// examples and why the page exists, written for someone with a passing knowledge of PKI and secrets who has just been
+// told "you own certificate management" (the same reader as the New hire page). Also the Collectors page intro and its
+// "Adding a new collector" guide. Data only; app.js renders it.
+// Classic script: the browser gets window.C360_PAGEGUIDE, Node tests get module.exports.
+// Write it generically: this file ships in the public repo, so no host names, people, paths, domains or addresses.
+// Examples use the fictional contoso.example names the tests use. Live values (the Docker host's name, this site's
+// discovery settings) are filled in by app.js at run time from the server, never written here.
+(function (root) {
+  // Every page: { what, use: [steps], examples: [text], why }. app.js adds live detail under some pages (Discovery
+  // settings, the computers that run collectors here).
+  const PAGES = {
+    newhire: {
+      what: 'The start page for a new certificate owner: what needs you today (live counts from the inventory), what you are responsible for, a first-week plan, the requests people will bring you, the words you will hear, and what c360 does not do.',
+      use: [
+        'Open it first every morning. "What needs you today" lists problems most urgent first; each button opens the page with the detail.',
+        'In your first week, work down "Your first week" in order and tick each step. Ticks are kept in this browser only.',
+        'When someone asks you for something, find their question under "When someone comes to you" and follow the links.'
+      ],
+      examples: [
+        '"Collectors failing or late: 1" at the top means one source stopped reporting. Its certificates are missing from every other page until it is fixed, so open Collectors before you trust any other count.',
+        '"Expiring within 30 days: 3, 1 of them within 7 days" opens Expiry already filtered to the 7-day band, so you start with the certificate that breaks first.'
+      ],
+      why: 'Certificate management is a job of many small, scheduled checks. This page turns them into one list so nothing is forgotten, and gives someone new a map of the rest of c360.'
+    },
+
+    expiry: {
+      what: 'Every certificate c360 has seen, from every collector, sorted soonest expiry first. The tiles count the renewal work by band: expired, within 7, 30, 60 and 90 days, and later. Red means expired or within 7 days, amber within 30 days, purple within 90 days.',
+      use: [
+        'Click a tile to show only that band; click it again to show everything.',
+        'Open a row to see where the certificate is installed ("Installed at"), who issued it and whether it renews itself.',
+        'Read the Renewal column. "ACME" and "Windows" renew on their own: confirm they did. "Manual" needs a person: start a renewal with Renew in the details panel, or request one from the CA.',
+        'Tick "Show history" to see what is hidden by default: revoked certificates, certificates a newer one already replaces, and expired certificates installed nowhere (old records; nothing depends on them).'
+      ],
+      examples: [
+        'www.contoso.example, Manual, expires in 6 days, installed on WEB01 and WEB02: renew it today and install the new certificate on both servers, then check that the old row moves to "Replaced".',
+        'A certificate expired 40 days ago and "Installed on" says "not found": it is history and hidden. Only expired certificates that are still installed, and expired CA certificates, stay in the red band.'
+      ],
+      why: 'Expiry causes most certificate outages, and it is entirely predictable. This is the daily page: if every band up to 30 days is empty or in hand, nothing will expire by surprise.'
+    },
+
+    posture: {
+      what: ctx => `One grade per certificate (BAD, WARN, INFO or OK), the worst result of its checks: expiry, key size, SHA-1 signature, private key kept in software or exportable, one certificate shared across machines, lifetime, and readiness for shorter public lifetimes. Public TLS certificates may live at most ${ctx.publicMaxDaysNow ?? 200} days today, 100 days from 2027-03-15 and 47 days from 2029-03-15 (CA/Browser Forum ballot SC-081). The tiles show how much is renewed automatically and how many keys are in hardware.`,
+      use: [
+        'Sort by Grade and start with BAD: these are real weaknesses (weak key, SHA-1, expired and in use, a lifetime over the public limit).',
+        'Then filter Public = yes and Renewal = Manual: every public certificate renewed by hand will soon need renewing every few weeks, so these are the ones to automate first.',
+        'Use the Findings column for the reason. Plan replacements; this page never changes a certificate.',
+        'Treat the "RSA or ECC keys" tile as a planning number for the post-quantum migration, not as a fault.'
+      ],
+      examples: [
+        'api.contoso.example: BAD, "Key size: RSA 1024". Replace it with an RSA 2048 (or larger) or ECDSA P-256 key at the next renewal, or sooner if it is public.',
+        'portal.contoso.example: WARN, "47-day readiness: public, renewed by hand". Move it to ACME before lifetimes drop to 100 days in March 2027.'
+      ],
+      why: 'Expiry tells you when a certificate breaks. Posture tells you which certificates are weak today or will become unmanageable as lifetimes shrink, so you can fix them on your schedule rather than during an incident.'
+    },
+
+    issued: {
+      what: 'Every certificate a provider issued, read straight from the certificate authorities (CAs) and public CT logs c360 is connected to, in this column order: status, expiry, provider, issuer, name, where it is installed, and where its private key lives.',
+      use: [
+        'Filter by Provider to see one CA\'s certificates; every column header sorts and filters like a spreadsheet.',
+        'Watch "Installed": "not found" means the CA issued it but no collector finds it installed anywhere. Either it is unused, or it lives somewhere c360 does not read yet.',
+        'Open a row for full details, to download the certificate as PEM, or to test it.',
+        'Use this list for audits: it is the complete record of what each CA has issued that c360 can see.'
+      ],
+      examples: [
+        'Provider = AD CS, Status = Valid, Installed = "not found": a certificate someone requested and never deployed, or deployed on a server without a collector. Ask the requester, then revoke it if it is unused.',
+        'Key = software on vpn.contoso.example: its private key is in a file that can be copied. Consider an HSM or TPM-backed key at the next renewal.'
+      ],
+      why: 'The CA\'s own record is the source of truth for what exists. Comparing it with where certificates are actually installed finds forgotten, duplicated and unmanaged certificates.'
+    },
+
+    hsm: {
+      what: 'Every private key held in a hardware security module (HSM): its label, which HSM holds it, its algorithm, whether it can be exported, and the certificates that use it. Keys and certificates are matched by their public key, so a certificate stored anywhere (a file, a Windows store, the CT logs) still links to its key here.',
+      use: [
+        'Pick one HSM from the HSM filter when you have several.',
+        'Check "Exportable": an HSM key that can be exported loses most of its protection. It should say "no".',
+        'Read "Certificates for this key" and "Certificate stored": a key with no live certificate may be ready to retire; a key with several certificates is reused across renewals or services.',
+        'Open a key for its HSM attributes and object IDs, which the HSM administrator needs for any change.'
+      ],
+      examples: [
+        'Key "app-signing-2026" in HSM partition "prod-pki": RSA 3072, Exportable = no, one valid certificate for signing.contoso.example stored outside the HSM in a file. That is normal: the certificate is public; only the key must stay in hardware.',
+        'A key with "Certificates for this key: none": either its certificate expired and was deleted, or the certificate has not been collected yet. Ask the key owner before anyone deletes it.'
+      ],
+      why: 'A certificate is only as trustworthy as its private key. This page proves which important keys are in hardware that never lets them out, and shows which keys belong to which certificates before an HSM change.'
+    },
+
+    allocations: {
+      what: 'Where each certificate is installed: the computer, which collector saw it there, and the exact location (certificate store, file path, server address, vault). A certificate found in two or more places is marked shared.',
+      use: [
+        'Tick "Shared only" to list certificates installed on more than one machine.',
+        'Before you renew or revoke a certificate, open it here to get the full list of places the replacement must reach.',
+        'Filter Computer to see everything installed on one server before it is rebuilt or retired.'
+      ],
+      examples: [
+        'wildcard *.contoso.example on WEB01, WEB02, LB01 and a cloud vault: one private key copied to four places. A renewal has to reach all four, and a leak on any one exposes all of them. Plan separate certificates per service.',
+        'Before retiring SQL01, filter Computer = SQL01 to see which certificates leave with it, and revoke the ones nothing else uses.'
+      ],
+      why: 'Renewals and revocations fail when a copy is missed. Knowing every place a certificate lives turns "renew it" into a checklist instead of a guess.'
+    },
+
+    discovery: {
+      what: 'Certificates nobody told c360 about, found two ways. Shadow certificates: live public certificates for your domains, from the public Certificate Transparency (CT) logs, that c360 cannot match to any installed certificate, known key or expected CA. TLS endpoints: the certificate every server on the configured networks presents when c360 completes a TLS handshake with it.',
+      use: [
+        'Work the Shadow certificates table first: for each one, find out who ordered it, then either connect a collector to where it lives or have it revoked.',
+        'In TLS endpoints, look at "Also seen by": "only this sweep" means no other collector knows that certificate. Usually it is a self-signed appliance certificate, or a server whose certificate store c360 does not read yet.',
+        'Sort TLS endpoints by Days to catch servers still presenting an expired certificate.',
+        '"How discovery works", inside this box, lists the domains, networks and ports this installation actually checks.'
+      ],
+      examples: [
+        'Shadow: shop.contoso.example issued by a public CA you do not use, no key known. A team bought a certificate outside your process; bring it under management and add that CA to the expected list if it is approved.',
+        'TLS endpoint 192.0.2.20:443, self-signed, "only this sweep": a printer or storage appliance with its factory certificate. Replace it with one from your internal CA, or record it as accepted.'
+      ],
+      why: 'Collectors only see the systems they are pointed at. Discovery checks from the outside (public logs) and the network (handshakes) so that unknown certificates show up before they expire unnoticed.'
+    },
+
+    secrets: {
+      what: 'Every secret c360 can see, by name and location, never by value: secrets in the vaults on each computer, secret files, cloud key vault entries, and app credentials (client secrets, app certificates, SAML signing certificates). Columns: status, expiry, type, where it lives, which computer or tenant, name, when it last changed, and how to rotate it.',
+      use: [
+        'Sort by Status and deal with Expired, then Expiring.',
+        'For secrets with no expiry date, use "Last changed": anything not changed in a year or more is stale and goes on your rotation list.',
+        'Open a row for the full location and the rotation steps; app credentials link straight to the identity admin center.',
+        'When someone with access leaves, filter by the places they could reach and rotate those secrets.'
+      ],
+      examples: [
+        'App credential "contoso-billing-api client secret", expires in 12 days: create a new secret in the identity admin center, update the app that uses it, then delete the old secret.',
+        'Vault secret "smtp-relay" on HOST01, no expiry, last changed 2 years ago: rotate it with the mail team and record the new date.'
+      ],
+      why: 'Secrets fail the same way certificates do: they expire, go stale or leak, and they are scattered across machines and clouds. One list with locations is what makes rotation possible. c360 never reads a secret value.'
+    },
+
+    collectors: {
+      what: 'A collector is a small read-only script that reads one source (a certificate authority, a computer\'s certificate stores, an HSM, a cloud vault, public logs, a ticket system) and hands what it found to c360. Each row is one collector\'s latest run: which computer ran it, when, how many certificates, keys, tickets or secret names it found, and any problem it hit. Every other page is built from these results.',
+      use: [
+        'Check this page first, every day. Every row should be "OK": collected within the last day, with no problems.',
+        '"Late" means the collector has not reported for over a day: its schedule stopped or the computer that runs it is off. "Problem" means it ran but could not read everything; the Problems column says why.',
+        'A late collector\'s last result stays in c360, but anything that changed since then is missing. A collector with a problem may have reported only part of its source, or nothing: its certificates can drop out of every other page until the next good run. Fix both before you trust other counts.',
+        '"Computer (ran on)" is the computer that ran the collector, not where the certificates live. The same collector run on several computers (for example the Windows certificate store collector) gives one row per computer.',
+        'Planning to connect something new? Read "Adding a new collector" at the bottom of this page.'
+      ],
+      examples: [
+        'Windows on HOST01 and Windows on WEB01: the Windows collector runs on each computer and reports that computer\'s own certificate stores and keys.',
+        'Certificate Transparency, collected 30 hours ago: Late. The container\'s hourly schedule stopped; restart collection, then press Refresh and check the time updates.',
+        'Thales Luna, Problems: "login failed": the collector could not sign in to the HSM, so its keys are missing from the HSM page. Fix the stored credential and do not retry with guessed passwords: HSM roles lock after a few wrong logins.'
+      ],
+      why: 'c360 only knows what its collectors read. This page is how you know the inventory is complete, and where each part of it comes from.'
+    },
+
+    renewals: {
+      what: 'Closed-loop certificate renewals. A renewal moves through stages: waiting for the target computer to make a new key and send its certificate signing request (CSR), waiting for someone to submit the CSR to the CA, issued, and installed. The Renewal agents table lists the computers that can run renewals by themselves.',
+      use: [
+        'Start a renewal from a certificate: open it on Expiry or Issued and press Renew, choosing the computer that will hold the new key.',
+        'The renewal agent on that computer (or a remote run through Defender Live Response) makes a new key in the computer\'s TPM and sends the CSR here. The private key never leaves the computer.',
+        'When a row reaches "Waiting for issuance", copy the command shown and submit the CSR to the CA. This step stays with a person by design.',
+        'The computer installs the issued certificate and reports back; the row turns "Installed" and the old certificate shows as Replaced on Expiry.',
+        'Press Trust only for an agent you have just installed yourself on that computer; Remove stops an agent at once.'
+      ],
+      examples: [
+        'Renew app01.contoso.example to APP01: the agent on APP01 picks it up within 10 minutes, the row shows "Waiting for issuance", you submit the CSR to the internal CA, and within the next run APP01 installs the new certificate with a TPM key.',
+        'A new agent shows as Pending: it does nothing until you press Trust, and once trusted it can only act on renewals for its own computer.'
+      ],
+      why: 'Shorter certificate lifetimes make hand renewals unsustainable. This page shows how a renewal can run end to end with the key made where it is used, while a person still approves what the CA issues.'
+    },
+
+    revocations: {
+      what: 'Requests to revoke certificates, read from the ticket system, each matched to its certificate by serial number. Before the CA acts, each row shows the blast radius: where the certificate is installed, whether it is shared, and other live certificates on the same private key. After the CA revokes it, "Prove" checks the CA\'s published revocation list (CRL) and its OCSP responder.',
+      use: [
+        'Read "Installed on" and "same key" before anyone revokes: revocation breaks every place that still uses the certificate. Put a replacement in place first.',
+        'Once the CA has revoked it, press "Prove (CRL + OCSP)" to confirm the revocation is published to clients.',
+        'Press "Copy evidence" and paste the text into the ticket to close it with proof.',
+        'c360 never revokes anything and never writes to the ticket system; the CA owner does the revocation.'
+      ],
+      examples: [
+        'Ticket RITM0010001: revoke serial 3f0a..., reason keyCompromise. c360 shows it installed on WEB01 and WEB02 with one other certificate on the same key. Replace both certificates, then ask the CA to revoke both.',
+        'Stage "Not in inventory": the serial matches no certificate c360 has seen. Check the serial in the ticket, or which CA issued it.'
+      ],
+      why: 'A revocation done blind causes outages, and one never proven may not reach clients. This page makes both visible: what will break before, and evidence of the revocation after.'
+    },
+
+    requests: {
+      what: 'Where certificate change requests are handled. c360 is the inventory; asking for a new certificate, approving it and delivering it to a computer happens in a separate change tool.',
+      use: [
+        'Raise new certificate requests in the change tool named below.',
+        'After the request is fulfilled, the new certificate shows up on Issued and Allocations once the collectors next run.'
+      ],
+      examples: [
+        'A team needs a certificate for reports.contoso.example on APP02: they raise a change request, it is approved and the enrollment runs on APP02, and you confirm the new certificate appears on Allocations under APP02.'
+      ],
+      why: 'Keeping requests and approvals in a change tool gives an audit trail, while c360 stays a read-only view that checks the result.'
+    },
+
+    certtest: {
+      what: 'Run a test on one certificate. The c360 container runs the network checks now: validity, chain to a trusted root, revocation lists (CRL and delta CRL), issuer download (AIA) and OCSP. The Windows script also asks the Docker host to run certutil -verify -urlfetch and check its machine trust stores. Read-only: nothing is issued, revoked or installed.',
+      use: [
+        'Search for the certificate by name, DNS name or issuer, and pick it. Only certificates c360 holds in full can be tested.',
+        'Choose a script: "Everything" for a full check, or the Windows script when an app on Windows reports the problem.',
+        'Press Run test and read each line: PASS, WARN, FAIL or INFO. Open "Show checks" for detail.',
+        'For every FAIL, Troubleshooting has what to do. The PowerShell commands at the bottom repeat the checks on any Windows PC.'
+      ],
+      examples: [
+        'Someone reports "certificate not trusted" for intranet.contoso.example: run Everything. "Chain: FAIL, issuer not found" means the server does not send its intermediate CA certificate, or the client does not trust your root.',
+        '"CRL: FAIL, EXPIRED (next update passed)": the CA has not published a fresh revocation list, so strict clients reject every certificate it issued. Tell the CA owner.'
+      ],
+      why: 'Most certificate errors come down to a short list of causes. Running the same checks every time finds the cause in minutes instead of hours.'
+    },
+
+    issuertest: {
+      what: 'Synthetic checks against each certificate authority c360 knows, run from the c360 container: health, the CA certificate\'s own expiry, CRL freshness and signature, OCSP, and ACME availability for public CAs. Read-only: they download lists and status, and never request or revoke a certificate.',
+      use: [
+        'Press a test button to run that issuer\'s checks now.',
+        'Read the overall badge, then each line. A "Validate" line runs a full certificate test on a real certificate from that issuer.',
+        'For a FAIL, open Troubleshooting, section "When an issuer test fails".'
+      ],
+      examples: [
+        'Test AD CS: "CRL: WARN, in the last 20% of its validity" is the early warning that CRL publishing has stopped. Fix it before every certificate from that CA starts failing revocation checks.',
+        'Test Let\'s Encrypt: "Renewal window (ARI): WARN, RENEW NOW" for portal.contoso.example means the CA asks for an early renewal; renew it today.'
+      ],
+      why: 'When a CA stops publishing its revocation list or its own certificate nears expiry, every certificate it issued fails at once. Testing the issuers catches that before users do.'
+    },
+
+    troubleshooting: {
+      what: 'The top 10 PKI troubleshooting steps, in the order to try them. Each step says why it matters, which c360 test automates it, a button that runs that test, and what to do for every failed check the test can report. Issuer test failures and what is not automated yet are at the end.',
+      use: [
+        'Start with Certificate test: pick the failing certificate and run Everything.',
+        'Go down the steps in order and stop at the first one that explains the failure; the index at the top jumps to each step.',
+        'Copy the PowerShell commands to repeat a check on the computer where the problem happens.'
+      ],
+      examples: [
+        '"Validity period: FAIL, not valid yet" points to step 1: the client clock is wrong. Run the time commands shown there on that computer.',
+        'A browser "name mismatch" error points to step 2: the address users type is not in the certificate\'s Subject Alternative Names. Reissue with the right names; a renewal copies the old ones.'
+      ],
+      why: 'Every test c360 runs has a known next step for each way it can fail, so a failed check never leaves you guessing.'
+    }
+  };
+
+  // Collectors page: the "Adding a new collector" guide (a collapsible section the intro links to).
+  // Each topic: { id, title, points }. Written from how c360 collectors really work (collectors/, server/model.mjs).
+  const COLLECTOR_GUIDE = [
+    { id: 'readonly', title: 'Read-only, always', points: [
+      'A collector only reads. It never creates, changes, renews, revokes, deletes or restarts anything on the system it reads, not even "just to test".',
+      'Give it the narrowest read-only permission the source offers: a read-only role on the CA, list-only access to a cloud key vault, read-only API scopes for a directory, a monitoring user on an appliance.',
+      'Never read secret values. For secrets, collect names, locations and dates only. For keys, collect public keys and attributes, never the private key.',
+      'Watch for logins that lock: some systems (HSM roles, for example) lock after a few wrong passwords. Stop at the first failed login and report it; never retry with guesses.'
+    ] },
+    { id: 'credential', title: 'Where its credential lives', points: [
+      'Store the collector\'s login in the local secret store of the computer that runs it (a SecretManagement vault, Docker secret or managed identity), never in the config file, the repository or a scheduled task\'s arguments.',
+      'Use a dedicated identity for each collector (its own app registration or service account) so it can be audited and revoked on its own.',
+      'Put the credential\'s expiry date on your calendar, and make sure the Secrets page lists it so it gets rotated like everything else.',
+      'Never print or log the credential, including in error messages.'
+    ] },
+    { id: 'where', title: 'Which computer runs it', points: [
+      'Run the collector where it can reach the source without remoting: c360 never uses PowerShell remoting, WinRM or SSH between computers. Each computer runs its own collectors.',
+      'Sources reachable over the network (CAs with an API, cloud services, public logs, TLS endpoints) can run in the c360 container on its schedule.',
+      'Sources that only exist on one machine (its Windows certificate stores, its TPM, its local secret vaults) run on that machine, usually as a scheduled task.',
+      'The computer that ran it is what the "Computer (ran on)" column shows, so name computers clearly.'
+    ] },
+    { id: 'schedule', title: 'How often it runs', points: [
+      'Hourly suits most sources. Daily is fine for slow-changing ones; anything older than about a day is shown as Late.',
+      'Keep each run short. A slow source (a large network sweep, a CA with many thousands of certificates) should page its results and use timeouts, so it never delays the others.',
+      'Each run replaces that collector\'s previous result from the same computer, so a certificate that disappears from the source drops off on the next run.'
+    ] },
+    { id: 'format', title: 'What it hands to c360 (the inbox)', points: [
+      'A collector writes one JSON file per run into c360\'s inbox folder, named <collector>-<COMPUTER>.json. Write it to a temporary file first and then rename it, so c360 never reads half a file.',
+      'The file follows schema c360.envelope/1: collector, host, collectedAt (an ISO date), and arrays of certificates, keys and errors. Optional arrays carry tickets (requests), app credentials and secret names.',
+      'Send each certificate as base64 DER when you can; c360 then works out every field itself. Send parsed fields (sha256, notAfter, dnsNames...) only when the source cannot give the certificate itself.',
+      'Give a location for each certificate (store, file path, server address, vault) so the Allocations page can say where it lives.',
+      'A file that is not valid JSON or misses a required field is listed under "Rejected inbox files" on this page and ignored; it never breaks the dashboard.'
+    ] },
+    { id: 'failure', title: 'Failure and staleness', points: [
+      'When the source cannot be reached, still write a file, with an empty list and the reason in errors. A file with an error shows up as "Problem"; no file at all only shows up later as "Late".',
+      'Report partial failures too (one CA of three unreachable), so nobody mistakes a short list for a complete one.',
+      'Keep error messages short and free of secrets; they are shown on this page and on New hire.',
+      'Add a "what to do" entry on Troubleshooting for any new test check you add, so every failure has a known next step.'
+    ] },
+    { id: 'dedupe', title: 'Duplicates and linking', points: [
+      'Do not de-duplicate yourself. c360 merges the same certificate seen by several collectors by its SHA-256 fingerprint and keeps every sighting.',
+      'Keys and certificates are linked by their public key (SPKI SHA-256). Send the public key with each key when the source allows it; when it cannot, send a key hint (store|label) on the certificate.',
+      'Use a collector id that is stable and lower case, and add it to the Collectors page groups and "What it reads" text, so it gets a friendly name.'
+    ] },
+    { id: 'test', title: 'Testing before it goes live', points: [
+      'Run it once by hand on the computer that will run it, and look at the file it writes before c360 reads it.',
+      'Check the counts against the source\'s own console (for example the number of issued certificates on the CA).',
+      'Then let c360 read it: its row should appear here as OK, and its certificates should show on Issued, Expiry and Allocations.',
+      'Add an automated test with fictional sample data (the demo inbox uses contoso.example names), and run npm test and npm run check before opening a pull request.'
+    ] }
+  ];
+
+  const data = { PAGES, COLLECTOR_GUIDE };
+  if (typeof module === 'object' && module.exports) module.exports = data;
+  else root.C360_PAGEGUIDE = data;
+})(typeof window === 'undefined' ? globalThis : window);

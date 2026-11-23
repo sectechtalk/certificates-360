@@ -56,7 +56,11 @@ $chainPem = Join-Path $dir "$Id.chain.pem"   # the CA chain (issuing CA, root), 
 if ((Test-Path $cer) -and (Test-Path $chainPem)) { Write-Host "Already issued: $cer (CA chain: $chainPem)" -ForegroundColor Green; return }
 $chainOnly = Test-Path $cer   # issued earlier, before the chain was saved: fetch only the chain
 
-$req = Invoke-RestMethod "$C360/api/renewals" -TimeoutSec 30
+# c360 needs sign-in; the tools on this Docker host send the key c360 wrote to data\csr\host-tools.key instead.
+$hostKeyFile = Join-Path $Repo 'data\csr\host-tools.key'
+$C360Headers = @{}
+if (Test-Path $hostKeyFile) { $C360Headers['X-C360-Host-Key'] = (Get-Content -Raw $hostKeyFile).Trim() }
+$req = Invoke-RestMethod "$C360/api/renewals" -Headers $C360Headers -TimeoutSec 30
 $r = $req.renewals | Where-Object id -eq $Id
 if (-not $r) { throw "c360 has no renewal $Id." }
 Write-Host "Renewal $Id : $($r.renews.commonName) -> $($r.target)   key: $($r.csr.keyAlgorithm) (TPM)"
@@ -138,7 +142,7 @@ if ($Method -ne 'RunAs') {
 }
 
 if (-not $CaConfig) {
-    $inv = Invoke-RestMethod "$C360/api/inventory" -TimeoutSec 60
+    $inv = Invoke-RestMethod "$C360/api/inventory" -Headers $C360Headers -TimeoutSec 60
     $name = $inv.certificates | Where-Object { $_.sources -contains 'adcs' -and -not $_.isCA -and $_.issuerCommonName } |
         Group-Object issuerCommonName | Sort-Object Count -Descending | Select-Object -First 1 -ExpandProperty Name
     if (-not $name) { throw 'c360 knows no AD CS certificates, so the CA name is unknown. Pass -CaConfig "host\CA name".' }

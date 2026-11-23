@@ -75,7 +75,11 @@ $TenantId = $TenantId ? $TenantId : ($dotenv.C360_DEFENDER_TENANT_ID ? $dotenv.C
 $ClientId = $ClientId ? $ClientId : $dotenv.C360_DEFENDER_CLIENT_ID
 $Vault = $Vault ? $Vault : ($dotenv.C360_SECRET_VAULT ?? 'c360')
 
-function Get-C360([string]$path) { Invoke-RestMethod "$C360$path" -TimeoutSec 20 }
+# c360 needs sign-in; the tools on this Docker host send the key c360 wrote to data\csr\host-tools.key instead.
+$hostKeyFile = Join-Path $Repo 'data\csr\host-tools.key'
+$C360Headers = @{ 'X-C360-Request' = '1' }
+if (Test-Path $hostKeyFile) { $C360Headers['X-C360-Host-Key'] = (Get-Content -Raw $hostKeyFile).Trim() }
+function Get-C360([string]$path) { Invoke-RestMethod "$C360$path" -Headers $C360Headers -TimeoutSec 20 }
 function Get-ServerUrl {
     if ($Server) { return $Server.TrimEnd('/') }
     $u = try { (Get-C360 '/api/renewals').serverUrl } catch { $null }
@@ -146,7 +150,7 @@ function Invoke-LiveResponse([string]$name, [string]$scriptArgs, [string]$commen
 function Send-Dispatch($renewalId, $result, $detail) {
     try {
         $b = @{ via = 'defender'; status = $result.status; action = $result.id; detail = $detail } | ConvertTo-Json
-        $null = Invoke-RestMethod -Method Post "$C360/api/renewals/$renewalId/dispatch" -Body $b -ContentType 'application/json' -Headers @{ 'X-C360-Request' = '1' } -TimeoutSec 20
+        $null = Invoke-RestMethod -Method Post "$C360/api/renewals/$renewalId/dispatch" -Body $b -ContentType 'application/json' -Headers $C360Headers -TimeoutSec 20
     } catch { Say "        (could not note it on the c360 renewal: $(ErrText $_))" Yellow }
 }
 function Get-WaitingRenewal($name) { @((Get-C360 '/api/renewals').renewals | Where-Object { $_.target -eq $name -and $_.stage -in 'Waiting for CSR', 'Issued' -and $_.keyStore -eq 'machine' }) }

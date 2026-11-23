@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="style.css">
   <script src="theme.js"></script>
   <script type="module" src="shell.js"></script>
+  <script type="module" src="auth.js"></script>
 </head>
 <body>
   <div class="shell">
@@ -37,15 +38,18 @@
         <a class="nav-item" href="#issuertest" data-tab="issuertest"><span data-nav-icon="stamp"></span>Issuer tests</a>
         <a class="nav-item" href="#troubleshooting" data-tab="troubleshooting"><span data-nav-icon="wrench"></span>Troubleshooting</a>
       </div>
-      <div class="rail-tools"><button id="theme-toggle" type="button" aria-pressed="false"><span class="theme-label">Dark mode</span></button></div>
+      <div class="rail-tools"><div id="auth-status" class="auth-status"></div><button id="theme-toggle" type="button" aria-pressed="false"><span class="theme-label">Dark mode</span></button></div>
     </nav>
     <div class="content">
+      <div id="auth-banner" class="auth-banner" role="status" hidden></div>
       <div class="context">
         <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="rail" aria-expanded="false">Menu</button>
         <h1 id="page-title">New hire</h1>
         <span id="generated" class="muted"></span>
+        <span id="activity" class="activity" role="status" aria-live="polite" hidden></span>
         <button id="refresh" type="button">Refresh</button>
       </div>
+      <section id="guide" class="guide-wrap" aria-label="About this page"></section>
       <section id="tiles" class="tiles" aria-label="Summary"></section>
       <div class="filters" id="filters">
         <input id="q" type="search" placeholder="Search subject, DNS name, issuer, label" aria-label="Search">
@@ -60,13 +64,15 @@
         <span class="check"><label><input id="showDone" type="checkbox"> Show history</label><button type="button" class="tip" popovertarget="tip-history" aria-label="More about history">?</button><span id="tip-history" class="tip-text" popover role="tooltip">Revoked certificates, certificates a newer one with the same name and issuer already replaces, and expired certificates installed nowhere.</span></span>
       </div>
       <main>
-        <div id="view" class="table-wrap"></div>
+        <div id="view" class="table-wrap"><div class="empty busy-text">Loading the inventory…</div></div>
         <aside id="detail" hidden></aside>
       </main>
     </div>
   </div>
+  <script src="busy.js"></script>
   <script src="troubleshooting.js"></script>
   <script src="newhire.js"></script>
+  <script src="pageguide.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

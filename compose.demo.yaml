@@ -1,7 +1,7 @@
 # c360 demo: the dashboard with fictional contoso.example data. No .env, no secrets, no HSM, no host folders.
 #   docker compose -f compose.demo.yaml up -d --build     then open http://localhost:3360
 #   docker compose -f compose.demo.yaml down              removes it (the demo data lives only in the container)
-# Collectors are off (nothing is read from your network). For the real setup use compose.yaml (see README).
+# Collectors are off (nothing is read from your network). Sign-in is off too, and only here (C360_AUTH=demo). For the real setup use compose.yaml (see README).
 services:
   c360-demo:
     build: .
@@ -13,3 +13,6 @@ services:
       C360_DEMO: "1"
       C360_HOST: HOST01
       C360_COLLECT_MINUTES: "0"
+      # Demo only: no sign-in (a banner on every page says so). Accepted only with C360_DEMO=1 and its fictional data.
+      # The real setup (compose.yaml) always needs Entra sign-in with MFA; see README "Sign-in".
+      C360_AUTH: demo

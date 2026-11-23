@@ -1,4 +1,4 @@
-// Request guard: blocks DNS rebinding and cross-site requests (CSRF) while c360 has no sign-in.
+// Request guard: blocks DNS rebinding and cross-site requests (CSRF), in front of sign-in (server/auth.mjs).
 // - Host: only localhost, an IP address, the renewal.serverUrl host or C360_ALLOWED_HOSTS. A rebinding attack needs a
 //   DNS name the attacker controls, so a Host that is an IP address or localhost cannot be one.
 // - Every request that changes something (not GET/HEAD) must carry X-C360-Request: 1 (the dashboard and the README
@@ -24,9 +24,9 @@ export function isAllowedHost(hostHeader, extra = []) {
   return extra.map(e => hostName(e)).includes(name);
 }
 
-export function configuredHosts({ env = process.env, serverUrl = null } = {}) {
+export function configuredHosts({ env = process.env, serverUrl = null, publicUrl = null } = {}) {
   const list = String(env.C360_ALLOWED_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean);
-  try { if (serverUrl) list.push(new URL(serverUrl).host); } catch { /* not a URL: ignore */ }
+  for (const u of [serverUrl, publicUrl]) { try { if (u) list.push(new URL(u).host); } catch { /* not a URL: ignore */ } }
   return list;
 }
 
@@ -36,6 +36,9 @@ export function requestGuard({ allowedHosts = () => configuredHosts() } = {}) {
       return res.status(403).json({ error: 'c360 does not answer this host name. Add it to C360_ALLOWED_HOSTS in .env if it is yours.' });
     }
     if (SAFE.has(req.method)) return next();
+    // Entra's sign-in answer is a cross-site form post by design (response_mode=form_post); it is protected by the
+    // signed state and single-use nonce in server/auth.mjs instead.
+    if (req.method === 'POST' && req.path === '/auth/callback') return next();
     const origin = req.headers.origin;
     if (origin && origin !== 'null') {
       let ok = false;

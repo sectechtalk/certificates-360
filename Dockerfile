@@ -18,7 +18,7 @@ ENV NODE_ENV=production PORT=3360 C360_BIND=0.0.0.0 C360_INBOX=/data/inbox C360_
     C360_COLLECT_MINUTES=60 C360_COLLECT_SOURCES=pkilab,luna,ct,file,tlsscan,entra,keyvault \
     C360_LUNA_CLIENT=/opt/luna ChrystokiConfigurationPath=/opt/luna C360_LUNA_PIN_FILE=/run/secrets/luna_co_pin \
     F360_CLIENT_SECRET_FILE=/run/secrets/f360_client_secret \
-    POSHACME_HOME=/data/posh-acme
+    POSHACME_HOME=/data/posh-acme C360_TLS_DIR=/run/c360-tls C360_HTTPS_PORT=3443
 WORKDIR /app
 # vendor/ holds the shared tenant collector (@sectechtalk/f360-collector, a release .tgz from its own repo): copied
 # before npm ci so the build needs no GitHub token and no package registry. Its source is never copied into c-360.
@@ -33,7 +33,7 @@ COPY config/c360.container.sample.json ./config.sample/
 COPY docker/entrypoint.sh /usr/local/bin/c360-entrypoint
 RUN sed -i "s/\r$//" /usr/local/bin/c360-entrypoint && chmod +x /usr/local/bin/c360-entrypoint && mkdir -p /data/inbox /data/tests /opt/luna && chown -R node:node /data /opt/luna
 USER node
-EXPOSE 3360
+EXPOSE 3360 3443
 HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:3360/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 ENTRYPOINT ["tini", "--", "c360-entrypoint"]
 CMD ["node", "server/index.mjs"]

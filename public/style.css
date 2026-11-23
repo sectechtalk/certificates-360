@@ -89,6 +89,10 @@ th.filtered .colbtn { color:var(--accent); }
 .side .nav-label:first-child { padding-top:0; }
 .rail-tools { margin-top:auto; display:flex; flex-direction:column; gap:6px; }
 .rail-tools button { text-align:left; }
+.auth-status { display:flex; flex-direction:column; gap:2px; font-size:.85em; }
+.auth-status:empty { display:none; }
+.auth-user { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.auth-banner { padding:8px 12px; margin-bottom:8px; border:1px solid var(--warn); background:var(--warn-soft); color:var(--warn); border-radius:6px; font-weight:600; }
 .content { min-width:0; }
 .context { display:flex; align-items:center; gap:16px; min-height:56px; padding:8px 24px; border-bottom:1px solid var(--line); }
 .context h1 { margin:0; }
@@ -177,3 +181,30 @@ table.trouble td:first-child { width:22%; } table.trouble td:nth-child(2) { widt
 @media (forced-colors: active) { .nh-item, .nh-hero { border:1px solid CanvasText; } }
 /* Narrow screens: the page box takes the screen width and scrolls its own wide tables, so the page never scrolls sideways. */
 @media (max-width: 900px) { main { align-items:stretch; } main > .table-wrap { min-width:0; width:100%; } .nh-table { min-width:640px; } }
+/* "About this page" (every page) and the "Adding a new collector" guide: a collapsible explainer with readable prose. */
+.guide-wrap:empty { display:none; }
+.guide-wrap { padding:16px 24px 0; }
+.guide { background:var(--surface); border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:8px; padding:10px 16px; }
+.guide > summary { cursor:pointer; padding:2px 0; }
+.guide-title { font-weight:600; }
+.guide-body { max-width:110ch; padding-bottom:6px; }
+.guide-body h2 { font-size:var(--text-base); margin:14px 0 4px; }
+.guide-body h3 { font-size:var(--text-base); margin:16px 0 4px; }
+.guide-body p, .guide-body li { line-height:1.55; }
+.guide-body ol, .guide-body ul { margin:4px 0; padding-left:22px; }
+.guide-body li { margin:3px 0; }
+.guide-body .howto { border-top:1px solid var(--line); margin-top:14px; padding-top:4px; }
+.guide-topic { border-top:1px solid var(--line); margin-top:12px; }
+.guide-jump { padding-bottom:0; }
+@media (forced-colors: active) { .guide { border:1px solid CanvasText; } }
+
+/* ===== Busy feedback (public/busy.js): every press shows that something is happening ===== */
+button:active:not(:disabled) { background:var(--surface-2); transform:translateY(1px); }
+button.busy, button.busy:disabled { cursor:progress; opacity:1; color:var(--fg); }
+button.busy::before, .activity::before, .busy-text::before { content:''; display:inline-block; width:.9em; height:.9em; margin-right:6px; vertical-align:-.12em; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:c360-spin .7s linear infinite; }
+@keyframes c360-spin { to { transform:rotate(360deg); } }
+.context .activity { margin-left:auto; color:var(--muted); font-size:var(--text-sm); white-space:nowrap; }
+.context .activity:not([hidden]) + #refresh { margin-left:0; }
+.busy-error { margin-left:8px; color:var(--crit); font-size:var(--text-xs); }
+@media (forced-colors: active) { button.busy, button.busy:disabled { color:ButtonText; border-color:Highlight; } .busy-error { color:CanvasText; } }
+@media (prefers-reduced-motion: reduce) { button.busy::before, .activity::before, .busy-text::before { animation:none; border-right-color:currentColor; opacity:.6; } button:active:not(:disabled) { transform:none; } }

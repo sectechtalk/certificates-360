@@ -97,6 +97,20 @@ test('keyvault: 403 explains the missing role, errors never echo the client secr
   assert.deepEqual(off.errors, []);
 });
 
+test('keyvault: a vault that does not exist yet is one clear error, and the other vaults still list', async () => {
+  const env = { ...KV_ENV, C360_KEYVAULTS: 'kv-real,kv-not-made-yet' };
+  const fetchImpl = async url => {
+    if (url.includes('login')) return json(200, { access_token: 't' });
+    if (url.includes('kv-not-made-yet')) { const e = new TypeError('fetch failed'); e.cause = { code: 'ENOTFOUND' }; throw e; }
+    return json(200, { value: url.includes('/secrets') ? [{ id: 'https://kv-real.vault.azure.net/secrets/one', attributes: {} }] : [] });
+  };
+  const e = await collectKeyVaults({ env, now: () => NOW, fetchImpl });
+  assert.deepEqual(e.secrets.map(s => s.name), ['one']);
+  assert.equal(e.errors.length, 1, 'one line for the missing vault, not one per collection');
+  assert.match(e.errors[0], /kv-not-made-yet\.vault\.azure\.net does not resolve: the vault does not exist yet/);
+  assert.doesNotMatch(e.errors[0], /fetch failed/);
+});
+
 test('scheduler runs keyvault in Node, never hands it to PowerShell', async () => {
   let pwsh = null;
   const s = createScheduler({ root: '/x', minutes: 0, sources: 'ct,keyvault', run: async (r, src) => { pwsh = src; return { code: 0, output: 'ct ok' }; },

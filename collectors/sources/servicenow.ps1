@@ -1,4 +1,4 @@
-# ServiceNow "Certificate Revocation" requests (catalog items, sc_req_item), READ-ONLY: one GET to the Table API.
+# ServiceNow "Certificate Revocation" requests (catalog items, sc_req_item), READ-ONLY: one GET to the Table API (retried up to 3 times on 5xx or timeout).
 # Nothing is created, updated or commented in ServiceNow, and nothing is revoked anywhere. c360 matches each request
 # to its certificate by serial number and shows the blast radius and, once the CA has revoked it, the proof.
 #
@@ -40,7 +40,27 @@ $pair = $null; $cred = $null
 $fields = 'sys_id,number,state,priority,opened_at,opened_by,short_description,variables.ca,variables.serial_number,variables.reason_code,variables.justification'
 $q = [uri]::EscapeDataString("cat_item.name=$item^ORDERBYDESCopened_at")
 $uri = "$url/api/now/table/sc_req_item?sysparm_query=$q&sysparm_display_value=true&sysparm_fields=$fields&sysparm_limit=$max"
-try { $res = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 60 -MaximumRedirection 0 }
+# A developer instance answers an occasional HTTP 500/502/503/504 (or times out, or sends its HTML wake-up page)
+# even while the portal shows it Online. Retry those up to 3 times (waits 10 s, 30 s, 60 s) before giving up, so one
+# bad answer does not fail the whole read. A refused login (401/403) or any other 4xx is never retried.
+$waits = 10, 30, 60
+$res = $null; $lastErr = $null; $tries = 0
+for ($try = 0; $try -le $waits.Count; $try++) {
+    if ($try) { Start-Sleep -Seconds $waits[$try - 1] }
+    $tries++
+    try {
+        $res = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 60 -MaximumRedirection 0
+        $lastErr = $null
+        if ($res -is [string] -or -not $res.PSObject.Properties['result']) { $res = $null; $lastErr = 'nojson'; continue }
+        break
+    } catch {
+        $lastErr = $_
+        $c = $_.Exception.Response.StatusCode.value__
+        if ($c -and $c -lt 500 -and $c -notin 302, 307, 408, 429) { break }
+    }
+}
+if ($lastErr -eq 'nojson') { $headers = $null; throw "ServiceNow did not return JSON from $url after $tries tries (a developer instance that is asleep does this: wake it at developer.servicenow.com)" }
+try { if ($lastErr) { throw $lastErr } }
 catch {
     $code = $_.Exception.Response.StatusCode.value__
     # What ServiceNow said (its JSON error message, or an HTML page title), shortened; never the request or headers.
@@ -50,13 +70,9 @@ catch {
     $said = ($said -replace '[\x00-\x1f\x7f]', ' ').Trim(); if ($said.Length -gt 200) { $said = $said.Substring(0, 200) }
     $hint = if ($code -in 401, 403) { ': the stored login was refused' }
             elseif ($code -ge 500 -or $code -in 302, 307) { ' (a developer instance that is asleep or waking does this: open it in a browser or wake it at developer.servicenow.com, then run the collector again)' }
-    throw "ServiceNow GET failed$(if ($code) { " (HTTP $code)" })$(if ($said) { ": $said" })$hint"
+    throw "ServiceNow GET failed$(if ($code) { " (HTTP $code)" })$(if ($code -ge 500 -or -not $code) { " after $tries tries" })$(if ($said) { ": $said" })$hint"
 }
 finally { $headers = $null }
-# A sleeping developer instance answers with an HTML page instead of JSON.
-if ($res -is [string] -or -not $res.PSObject.Properties['result']) {
-    throw "ServiceNow did not return JSON from $url (a developer instance that is asleep does this: wake it at developer.servicenow.com)"
-}
 
 function Text($v, [int]$n = 400) {
     if ($null -ne $v -and $v -isnot [string] -and $v.PSObject.Properties['display_value']) { $v = $v.display_value }
