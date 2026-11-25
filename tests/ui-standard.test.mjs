@@ -84,6 +84,6 @@ test('rail: collapsible section headers and a unique shared icon for every page 
   const icons = pages.map(m => m[2]);
   assert.deepEqual(icons.filter((n, i) => icons.indexOf(n) !== i), []);
   for (const n of icons) assert.ok(ICONS_360[n], n);
-  assert.equal([...rail.matchAll(/<button type="button" class="nav-label" aria-expanded="true" data-section="[a-z-]+"><span>[^<]+<\/span><span class="nav-chevron" aria-hidden="true"><\/span><\/button>/g)].length, 3);
+  assert.equal([...rail.matchAll(/<button type="button" class="nav-label" aria-expanded="true" data-section="[a-z-]+"><span>[^<]+<\/span><span class="nav-chevron" aria-hidden="true"><\/span><\/button>/g)].length, 4);
   assert.doesNotMatch(css, /\.nav-(label|item) \{[^}]*font-size/, 'header and link sizes come from 360-base.css');
 });

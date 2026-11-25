@@ -19,6 +19,7 @@ import { matchRevocations, proofFromTest, STAGES } from './revocations.mjs';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRenewalStore, submitCommands, caChain, defenderCommands } from './renewals.mjs';
 import { createAgentStore } from './agents.mjs';
+import { adcsEvidence, adcsEvidenceCsv } from './adcs.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
@@ -143,6 +144,21 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
       const certificates = inv.certificates.map(({ der, ...c }) => ({ ...c, hasDer: Boolean(der) }));
       const discovery = { ...discoveryConfig(), collectMinutes: scheduler?.state?.enabled ? scheduler.state.minutes : null };
       res.json({ ...inv, certificates, rejected, discovery });
+    } catch (err) { next(err); }
+  });
+  // SOC 2 evidence of the AD CS hardening audit (read-only): JSON with a SHA-256 over the evidence, or CSV rows.
+  app.get('/api/adcs/evidence.json', async (req, res, next) => {
+    try {
+      const { inv } = await inventory();
+      if (!inv.adcs) return res.status(404).json({ error: 'no AD CS audit yet: run tools/Invoke-C360AdcsAudit.ps1 on the Docker host' });
+      res.attachment(`adcs-evidence-${now().toISOString().slice(0, 10)}.json`).json(adcsEvidence(inv.adcs, now()));
+    } catch (err) { next(err); }
+  });
+  app.get('/api/adcs/evidence.csv', async (req, res, next) => {
+    try {
+      const { inv } = await inventory();
+      if (!inv.adcs) return res.status(404).json({ error: 'no AD CS audit yet: run tools/Invoke-C360AdcsAudit.ps1 on the Docker host' });
+      res.type('text/csv').attachment(`adcs-evidence-${now().toISOString().slice(0, 10)}.csv`).send(adcsEvidenceCsv(inv.adcs, now()));
     } catch (err) { next(err); }
   });
   // ---- Closed-loop renewal (CSR relay; see server/renewals.mjs). c360 never makes keys and never contacts a CA. ----

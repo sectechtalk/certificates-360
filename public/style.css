@@ -63,7 +63,7 @@ button.tile { text-align:left; cursor:pointer; } button.tile.picked { outline:2p
 aside { width:420px; flex:none; background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:14px 16px; position:sticky; top:12px; max-height:calc(100vh - 24px); overflow:auto; }
 aside h2 { font-size:var(--text-base); margin:0 0 8px; word-break:break-word; }
 aside dl { display:grid; grid-template-columns:110px 1fr; gap:4px 10px; margin:0; }
-aside dt { color:var(--muted); } aside dd { margin:0; word-break:break-all; }
+aside dt { color:var(--muted); } aside dd { margin:0; overflow-wrap:anywhere; }
 aside a { color:var(--accent); cursor:pointer; }
 .empty { padding:24px; color:var(--muted); }
 @media (max-width: 900px) { main { flex-direction:column; } aside { width:100%; position:static; } .tiles, .filters, main, .context { padding-left:16px; padding-right:16px; } .props { grid-template-columns:1fr; } }

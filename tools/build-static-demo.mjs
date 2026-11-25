@@ -38,7 +38,7 @@ export async function buildStaticDemo(outDir) {
   };
   const files = new Map();
   try {
-    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts']) files.set(p, await get(p));
+    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts', '/api/adcs/evidence.json', '/api/adcs/evidence.csv']) files.set(p, await get(p));
     const inv = JSON.parse(files.get('/api/inventory'));
     for (const c of inv.certificates.filter(x => x.hasDer)) {
       const p = `/api/certificates/${encodeURIComponent(c.id)}/pem`;

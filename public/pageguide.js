@@ -128,6 +128,22 @@
       why: 'Secrets fail the same way certificates do: they expire, go stale or leak, and they are scattered across machines and clouds. One list with locations is what makes rotation possible. c360 never reads a secret value.'
     },
 
+    adcs: {
+      what: 'A read-only security audit of Active Directory Certificate Services. Every certificate template is checked against the known AD CS attack paths (ESC1 to ESC16, first published as "Certified Pre-Owned"): can the requester choose the name, can the certificate log on, does anyone approve it, and who can enroll or edit it. The CA is checked for the Microsoft KB5005413 NTLM relay mitigations (HTTPS only, Extended Protection, NTLM off) and for the CA settings attackers look for. The tiles count findings by severity; the evidence links export everything for an auditor.',
+      use: [
+        'Start with Critical and High findings. Open a row to see what c360 found, who can use it, how to fix it and the reference it comes from.',
+        '"Who can use it" matters most: a path open to Domain Users or Authenticated Users means anyone in the forest can use it, so fix those first. A named group is high until you confirm it holds only the people who need it.',
+        '"Live: no, not published" means no CA issues that template today. It is low severity, but publishing it later opens the path, so fix or delete it.',
+        'Work down the KB5005413 table for each CA: every row should be Pass or Not applicable.',
+        'After a fix goes through change control, run the audit again (or wait for the daily run) and check the finding is gone. Download the evidence file for the audit record.'
+      ],
+      examples: [
+        'ESC1, critical, template "Contoso VPN User", who can use it: Domain Users. The requester types the subject and the certificate can log on, so any user can request a certificate as a domain admin. Fix: build the subject from Active Directory, or require manager approval, and limit Enroll to the VPN group.',
+        'ESC8, high, /CertSrv on ca01.contoso.example: web enrollment answers over plain HTTP with NTLM. An attacker who makes a domain controller authenticate to them can relay it here and get a certificate for that DC. Fix per KB5005413: require SSL, set Extended Protection to Required, remove NTLM, or remove web enrollment if nobody uses it.'
+      ],
+      why: 'A misconfigured template or CA is one of the fastest ways from any domain account to domain admin, and the certificate keeps working after the password is reset. This page finds those paths without changing anything, says how to close each one, and keeps a dated, hashed record that shows auditors the PKI is checked and fixed.'
+    },
+
     collectors: {
       what: 'A collector is a small read-only script that reads one source (a certificate authority, a computer\'s certificate stores, an HSM, a cloud vault, public logs, a ticket system) and hands what it found to c360. Each row is one collector\'s latest run: which computer ran it, when, how many certificates, keys, tickets or secret names it found, and any problem it hit. Every other page is built from these results.',
       use: [

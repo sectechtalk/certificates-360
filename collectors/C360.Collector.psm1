@@ -54,7 +54,7 @@ function Write-C360Envelope {
     New-Item -ItemType Directory -Force -Path $Inbox | Out-Null
     $name = '{0}-{1}.json' -f $Envelope.collector, $Envelope.host
     $tmp = Join-Path $Inbox ".$name.tmp"
-    $Envelope | ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
+    $Envelope | ConvertTo-Json -Depth 12 -Compress | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
     Move-Item -LiteralPath $tmp -Destination (Join-Path $Inbox $name) -Force
     Join-Path $Inbox $name
 }

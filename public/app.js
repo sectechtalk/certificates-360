@@ -557,6 +557,98 @@ function showSecret(r) {
   ], [el('p', { class: 'small' }, 'c360 never reads secret values; this page shows names, locations and dates only.')]);
 }
 
+// ---- AD CS hardening: certificate templates and CAs checked against the known attack paths (ESC1-ESC16) and the
+// KB5005413 NTLM relay mitigations. Read-only audit from tools/Invoke-C360AdcsAudit.ps1; c360 changes nothing on a CA.
+const SEV_CLASS = { critical: 'g-bad', high: 'g-bad', medium: 'g-warn', low: 'g-info' };
+const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
+const CONTROL_STATUS = { pass: ['Pass', 'g-ok'], fail: ['Fail', 'g-bad'], warn: ['Partly', 'g-warn'], na: ['Not applicable', ''], unknown: ['Not checked', ''] };
+const CONTROL_ORDER = { fail: 0, warn: 1, unknown: 2, pass: 3, na: 4 };
+const sevBadge = s => badge(s, SEV_CLASS[s] || '');
+const controlBadge = c => badge(CONTROL_STATUS[c.status][0], CONTROL_STATUS[c.status][1]);
+function adcsTiles() {
+  const s = state.inv.summary.adcs;
+  const t = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v), el('div', { class: 'l' }, l));
+  if (!s) { $('tiles').replaceChildren(t('none', 'AD CS audit run yet')); return; }
+  $('tiles').replaceChildren(
+    t(s.critical, 'Critical findings', s.critical ? 'bad' : 'ok'),
+    t(s.high, 'High', s.high ? 'bad' : ''),
+    t(s.medium + s.low, 'Medium and low', s.medium ? 'warn' : ''),
+    t(`${s.riskyTemplates} of ${s.published}`, 'Published templates with an attack path', s.riskyTemplates ? 'bad' : 'ok'),
+    t(`${s.controlsPass} of ${s.controls}`, 'Relay and CA controls passing', s.controlsFail ? 'warn' : 'ok'),
+    t(s.cas, `CA${s.cas === 1 ? '' : 's'} in ${s.forest || 'the forest'}${s.domains > 1 ? ` (${s.domains} domains)` : ''}`));
+}
+function renderAdcs() {
+  const a = state.inv.adcs;
+  const runs = state.inv.collectors.filter(c => c.collector === 'adcsaudit');
+  const problems = runs.filter(c => c.errors.length).map(c => el('div', { class: 'empty s-Expired' }, `AD CS audit on ${c.host}: ${c.errors.join(' | ')}`));
+  if (!a) {
+    return el('div', {}, ...problems, el('div', { class: 'empty' },
+      el('p', {}, 'No AD CS audit has reported yet.'),
+      el('p', {}, `Run it on ${state.hostName} (the computer that runs the c360 container and the CA VM), in PowerShell 7 as administrator, from the c360 folder:`),
+      el('p', {}, el('code', {}, 'pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1'), ' ', copyButton('pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1')),
+      el('p', { class: 'small' }, 'It reads the certificate templates and CA settings (read-only) and writes adcsaudit-<computer>.json into the inbox. Add -Install to run it every day.')));
+  }
+  const s = a.summary;
+  const q = r => matches(r);
+  const findings = a.findings.filter(f => q([f.esc, f.object, f.displayName, f.title, f.principals, f.detail].join(' ')));
+  const controls = a.controls.filter(c => q([c.ca, c.title, c.detail, c.control].join(' ')));
+  const templates = a.templates.filter(t => q([t.name, t.displayName, ...t.esc, ...t.enroll.map(p => p.label)].join(' ')));
+  const yn = v => (v ? 'yes' : 'no');
+  return el('div', {},
+    el('p', { class: 'small pad' }, `Last audit: ${new Date(s.collectedAt).toLocaleString()} by ${s.host}${a.collectedFrom ? ` (read on ${a.collectedFrom})` : ''}. Forest ${s.forest || 'unknown'}: ${a.cas.map(c => `${c.name}${c.local ? '' : ' (AD settings only)'}`).join(', ') || 'no CA found'}. Read-only: nothing on the CA was changed. `,
+      el('a', { href: '/api/adcs/evidence.json', download: '' }, 'Download SOC 2 evidence (JSON with SHA-256)'), ' · ',
+      el('a', { href: '/api/adcs/evidence.csv', download: '' }, 'CSV')),
+    ...problems,
+    el('h2', { class: 'pad' }, 'Findings'),
+    grid('adcs-findings', findings, [
+      { key: 'sev', label: 'Severity', values: f => f.severity, sort: f => SEV_ORDER[f.severity], cell: f => sevBadge(f.severity) },
+      { key: 'esc', label: 'Attack path', values: f => f.esc, sort: f => f.esc.replace(/\d+/, d => d.padStart(2, '0')) },
+      { key: 'object', label: 'Template or CA', values: f => f.displayName || f.object },
+      { key: 'title', label: 'What is wrong', values: f => f.title },
+      { key: 'who', label: 'Who can use it', values: f => f.principals || '' },
+      { key: 'pub', label: 'Live', values: f => (f.published ? 'yes' : 'no, not published') }
+    ], showAdcsFinding, s.findings ? 'No findings match.' : 'No attack paths found. Keep the audit running: a template change can open one.'),
+    el('h2', { class: 'pad' }, 'NTLM relay mitigations (KB5005413) and CA settings'),
+    grid('adcs-controls', controls, [
+      { key: 'status', label: 'Status', values: c => CONTROL_STATUS[c.status][0], sort: c => CONTROL_ORDER[c.status], cell: controlBadge },
+      { key: 'ca', label: 'CA', values: c => c.ca },
+      { key: 'check', label: 'Check', values: c => c.title },
+      { key: 'detail', label: 'Found', values: c => c.detail, cell: c => el('span', { class: 'small' }, c.detail) }
+    ], showAdcsControl, 'No controls match.'),
+    el('h2', { class: 'pad' }, 'Certificate templates'),
+    grid('adcs-templates', templates, [
+      { key: 'name', label: 'Template', values: t => t.displayName },
+      { key: 'esc', label: 'Attack paths', values: t => (t.esc.length ? t.esc : ['none']), cell: t => (t.esc.length ? el('span', {}, t.esc.map(e => badge(e, t.published ? 'g-bad' : 'g-info'))) : el('span', { class: 'small' }, 'none')) },
+      { key: 'cas', label: 'Published on', values: t => (t.cas.length ? t.cas : ['not published']) },
+      { key: 'auth', label: 'Can log on', values: t => yn(t.clientAuth) },
+      { key: 'subject', label: 'Requester names subject', values: t => yn(t.suppliesSubject) },
+      { key: 'approval', label: 'Approval or signature', values: t => (t.approval ? 'manager approval' : t.signatures ? 'signature' : 'none') },
+      { key: 'enroll', label: 'Enroll', values: t => (t.enroll.length ? t.enroll.map(p => p.label) : ['admins only']), cell: t => el('span', { class: 'small' }, t.enroll.map(p => p.label).join(', ') || 'admins only') }
+    ], showAdcsTemplate, 'No templates match.'),
+    el('p', { class: 'small pad' }, 'Not checked from here: domain controller certificate mapping (StrongCertificateBindingEnforcement, ESC9/ESC10), LDAP signing and channel binding, and the settings of CAs other than the one the audit runs on (only their Active Directory objects are read).'));
+}
+function showAdcsFinding(f) {
+  detail(`${f.esc}: ${f.title}`, [
+    ['Severity', sevBadge(f.severity)], [f.objectType === 'template' ? 'Template' : 'Object', f.displayName ? `${f.displayName} (${f.object})` : f.object],
+    ['Published on', f.objectType === 'template' ? (f.cas.length ? f.cas.join(', ') : 'not published') : null], ['Who can use it', f.principals],
+    ['What c360 found', f.detail], ['How to fix', f.fix], ['MITRE ATT&CK', f.mitre],
+    ['Reference', f.reference ? el('a', { href: f.reference, target: '_blank', rel: 'noopener noreferrer' }, f.reference) : null]
+  ], [el('p', { class: 'small' }, 'c360 only reports. Make the change in your normal change process, then run the audit again to confirm the finding is gone.')]);
+}
+function showAdcsControl(c) {
+  detail(c.title, [['Status', controlBadge(c)], ['CA', c.ca], ['Found', c.detail], ['How to fix', c.fix],
+    ['Reference', c.reference ? el('a', { href: c.reference, target: '_blank', rel: 'noopener noreferrer' }, c.reference) : null]]);
+}
+function showAdcsTemplate(t) {
+  const fs = state.inv.adcs.findings.filter(f => f.objectType === 'template' && f.object === t.name);
+  detail(t.displayName, [['Name', t.name], ['Schema version', t.schemaVersion], ['Published on', t.cas.join(', ') || 'not published'],
+    ['EKUs', t.ekus.join(', ') || 'none (any purpose)'], ['Can log on to AD', t.clientAuth ? 'yes' : 'no'], ['Requester names the subject', t.suppliesSubject ? 'yes' : 'no'],
+    ['Manager approval', t.approval ? 'yes' : 'no'], ['Authorized signatures', t.signatures ? 'yes' : 'no'], ['Private key exportable', t.exportable ? 'yes' : 'no'],
+    ['Enroll', t.enroll.map(p => `${p.label}${p.cls === 'broad' ? ' (everyone in it)' : ''}`).join(', ') || 'admins only'],
+    ['Can edit (non-admins)', t.write.map(p => `${p.label} (${p.rights.join(', ')})`).join('; ') || 'nobody'],
+    ['Findings', fs.length ? el('div', {}, fs.map(f => el('div', {}, linkButton(`${f.esc}: ${f.title}`, () => showAdcsFinding(f))))) : 'none']]);
+}
+
 const RENEWAL_ORDER = ['Waiting for issuance', 'Issued', 'Waiting for CSR', 'Installed', 'Cancelled'];
 
 function renderRequests() {
@@ -575,6 +667,7 @@ const COLLECTOR_READS = {
   endpoint: 'TLS endpoints: the certificate each server presents (through the lab inventory bridge)',
   luna: 'Thales Luna Cloud HSM partition: keys and stored certificates (cmu, read-only)', ct: 'Certificate Transparency logs for your domains (Cert Spotter): every public certificate',
   file: 'Certificate files in a folder on disk (for example the folder where an ACME client keeps its Let\'s Encrypt certificates)', tlsscan: 'TLS sweep: the certificate each server on the configured networks and ports presents (handshake only)', windows: 'Windows certificate stores and TPM keys of this computer',
+  adcsaudit: 'AD CS hardening audit: certificate templates, enrollment rights, PKI objects in Active Directory and the CA\'s relay settings (LDAP and registry reads only)',
   servicenow: 'ServiceNow "Certificate Revocation" requests (one read-only GET; nothing is written)',
   entra: 'Microsoft Entra apps: client secrets, app certificates and SAML signing certificates with expiry (read-only Graph, shared f360-collector)',
   keyvault: 'Azure Key Vault: names and dates of secrets, keys and certificates (list only; values are never read)',
@@ -583,7 +676,7 @@ const COLLECTOR_READS = {
 };
 // Parent groups and display names (collector ids stay as the envelopes name them).
 const COLLECTOR_GROUPS = [
-  ['Certificate authorities', { adcs: 'AD CS', ejbca: 'EJBCA', openbao: 'OpenBao' }],
+  ['Certificate authorities', { adcs: 'AD CS', adcsaudit: 'AD CS hardening audit', ejbca: 'EJBCA', openbao: 'OpenBao' }],
   ['Cloud', { aws: 'AWS', azure: 'Azure', entra: 'Microsoft Entra', keyvault: 'Azure Key Vault' }],
   ['HSM', { luna: 'Thales Luna' }],
   ['Platforms', { kubernetes: 'Kubernetes' }],
@@ -719,20 +812,20 @@ function showKey(k) {
   ]);
 }
 
-const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
+const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'adcs', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
 function render() {
   if (!state.inv) return;
   document.querySelectorAll('.side [data-tab]').forEach(b => { if (b.dataset.tab === state.tab) { b.setAttribute('aria-current', 'page'); $('page-title').textContent = b.textContent; } else b.removeAttribute('aria-current'); });
   const t = state.tab, certTab = t === 'issued' || t === 'allocations' || t === 'expiry' || t === 'posture', inventoryTab = INVENTORY_TABS.includes(t);
   $('tiles').hidden = $('filters').hidden = !inventoryTab;
-  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (inventoryTab) tiles();
+  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (inventoryTab) tiles();
   $('showDone').closest('.check').hidden = t !== 'expiry';
   $('sharedOnly').closest('.check').hidden = t !== 'allocations';
   $('status').disabled = $('hideCa').disabled = $('hidePlatform').disabled = $('source').disabled = !certTab;
   $('hsmStore').hidden = t !== 'hsm';
-  for (const id of ['source', 'status']) $(id).hidden = t === 'secrets';
-  for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets';
-  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
+  for (const id of ['source', 'status']) $(id).hidden = t === 'secrets' || t === 'adcs';
+  for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets' || t === 'adcs';
+  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
   if ($('guide').dataset.tab !== t || state.guideStale) { $('guide').replaceChildren(pageGuide(t) || ''); $('guide').dataset.tab = t; state.guideStale = false; }
   $('view').replaceChildren(pages[t]());
 }

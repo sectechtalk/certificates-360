@@ -9,6 +9,7 @@ import { signatureHashOf } from './pkix.mjs';
 import { applyPosture } from './posture.mjs';
 import { cleanCredential, credentialNow, summarizeCredentials } from './entra.mjs';
 import { cleanSecret, secretRows, summarizeSecrets } from './secrets.mjs';
+import { cleanAdcs, auditAdcs } from './adcs.mjs';
 
 export const ENVELOPE_SCHEMA = 'c360.envelope/1';
 export const EXPIRING_DAYS = 30;
@@ -131,6 +132,7 @@ export function validateEnvelope(e) {
   for (const f of ['collector', 'host', 'collectedAt']) if (!e[f]) problems.push(`missing ${f}`);
   if (e.collectedAt && Number.isNaN(Date.parse(e.collectedAt))) problems.push('collectedAt is not a date');
   for (const f of ['certificates', 'keys', 'requests', 'credentials', 'secrets']) if (e[f] !== undefined && !Array.isArray(e[f])) problems.push(`${f} must be an array`);
+  if (e.adcs !== undefined && (e.adcs === null || typeof e.adcs !== 'object' || Array.isArray(e.adcs))) problems.push('adcs must be an object');
   return problems;
 }
 
@@ -207,7 +209,9 @@ export function buildInventory(allEnvelopes, now = new Date(), { expectedIssuers
   const requests = [];
   const credentials = new Map();  // Entra app credentials (entra collector), keyed by the f360 upsert id
   const hostSecrets = new Map();  // secret names + locations (secrets and keyvault collectors), never values
+  let adcs = null;                // AD CS hardening audit (adcsaudit collector): the newest run wins
   for (const e of envelopes) {
+    if (e.adcs && (!adcs || Date.parse(e.collectedAt) > Date.parse(adcs.collectedAt))) adcs = { data: e.adcs, collectedAt: e.collectedAt, host: e.host };
     const seen = { collector: e.collector, host: e.host, collectedAt: e.collectedAt };
     if (Array.isArray(e.requests)) requests.push(...e.requests.map(cleanRequest).filter(Boolean));
     for (const c of Array.isArray(e.credentials) ? e.credentials : []) {
@@ -254,7 +258,8 @@ export function buildInventory(allEnvelopes, now = new Date(), { expectedIssuers
     }
     collectors.push({ ...seen, certificates: certCount, keys: keyCount, errors, ...(Array.isArray(e.requests) ? { requests: e.requests.length } : {}),
       ...(Array.isArray(e.credentials) ? { credentials: e.credentials.length, sample: e.sample === true } : {}),
-      ...(Array.isArray(e.secrets) ? { secrets: e.secrets.length } : {}) });
+      ...(Array.isArray(e.secrets) ? { secrets: e.secrets.length } : {}),
+      ...(e.adcs && typeof e.adcs === 'object' ? { templates: Array.isArray(e.adcs.templates) ? e.adcs.templates.length : 0 } : {}) });
   }
 
   // Link certificates to keys. Pass 1: SPKI (proof). Pass 2: a collector's keyHint, but never against a key whose
@@ -306,8 +311,9 @@ export function buildInventory(allEnvelopes, now = new Date(), { expectedIssuers
   const entraCredentials = [...credentials.values()].sort((a, b) => order[a.status] - order[b.status]
     || (a.expiresAt || '9').localeCompare(b.expiresAt || '9') || a.id.localeCompare(b.id));
   const secrets = secretRows([...hostSecrets.values()], entraCredentials, now, EXPIRING_DAYS, site);
-  const summary = { ...summarize(certificates, keyList), entra: summarizeCredentials(entraCredentials), secrets: summarizeSecrets(secrets) };
-  return applyPosture({ generatedAt: now.toISOString(), summary, certificates, keys: keyList, collectors, requests, entraCredentials, secrets }, now);
+  const adcsAudit = adcs ? auditAdcs(cleanAdcs(adcs.data), { collectedAt: adcs.collectedAt, host: adcs.host }) : null;
+  const summary = { ...summarize(certificates, keyList), entra: summarizeCredentials(entraCredentials), secrets: summarizeSecrets(secrets), adcs: adcsAudit?.summary || null };
+  return applyPosture({ generatedAt: now.toISOString(), summary, certificates, keys: keyList, collectors, requests, entraCredentials, secrets, adcs: adcsAudit }, now);
 }
 
 function countBy(list, f) {

@@ -15,7 +15,7 @@ certificate lifecycle, including someone who has just been told "you own certifi
 **Live demo:** https://certificates-360.sectechtalk.com (read only, fictional data, rebuilt daily; see "Public demo site" below).
 
 ## What c360 changes, and what it never does
-- **Looking never changes anything.** Every Inventory and Tests page is read-only. Collectors only read; tests only
+- **Looking never changes anything.** Every Inventory, Hardening and Tests page is read-only. Collectors only read; tests only
   download CRLs and issuer certificates and send OCSP requests.
 - **One page acts: Renewals.** When you press Renew, the target computer (not c360) makes a new key in its own TPM,
   sends a CSR, and installs the issued certificate next to that key. c360 never makes, sees or exports a private key.
@@ -59,6 +59,15 @@ puts any error next to itself, and the status line at the top names what is runn
   is retried before it counts as a failure). The page ends with a guide to adding a new collector.
 - Every grid has spreadsheet-style column menus (sort, text search, checkbox filters). Windows device certificates
   (Entra device registration, Intune MDM) renew themselves and are hidden by default.
+
+### Hardening
+- **AD CS hardening**: a read-only audit of Active Directory Certificate Services. Every certificate template is checked
+  against the known AD CS attack paths (ESC1-ESC4, ESC9, ESC13, ESC15), the CA against ESC6, ESC7, ESC8, ESC11 and
+  ESC16, and the PKI objects in Active Directory against ESC5. Each finding says who can use it (anyone, or a named
+  group to review), how to fix it, the reference and MITRE ATT&CK T1649. A second table is the Microsoft KB5005413 NTLM
+  relay checklist per CA (HTTPS only, Extended Protection required, NTLM off, NTLMv1 refused, encrypted RPC requests).
+  **Download SOC 2 evidence** exports every finding and check as JSON with a SHA-256 over the evidence, or as CSV.
+  Data comes from `tools/Invoke-C360AdcsAudit.ps1` (see "AD CS hardening audit" below).
 
 ### Changes
 - **Renewals**: closed-loop renewal of a certificate c360 already knows. Stages: waiting for the CSR, waiting for you
@@ -324,6 +333,18 @@ Submitting the CSR to your CA stays manual: the Renewals page shows the command 
 CA runs in a Hyper-V VM on the Docker host, inside that VM with the admin login from the vault: `C360_CA_*` in `.env`)
 or `New-C360LetsEncryptCert.ps1` in the container for Let's Encrypt.
 
+### AD CS hardening audit
+On the Docker host, in PowerShell 7 as administrator, from the c360 folder:
+```powershell
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1            # one audit now, into data\inbox\adcsaudit-<COMPUTER>.json
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install   # plus a daily scheduled task "c360 AD CS audit" (04:23)
+```
+When the CA runs as a Hyper-V VM on the Docker host (`C360_CA_VM`, `C360_CA_ADMIN_USER`, `C360_CA_ADMIN_SECRET` in
+`.env`, the same login the AD CS renewal submit uses), it reads inside the VM over PowerShell Direct: certificate
+templates, enrollment services and PKI container permissions from Active Directory (LDAP), the CA's policy and
+interface flags and permissions from its registry, and the web enrollment settings from IIS (`appcmd list`). It changes
+nothing. On a domain-joined CA server, `-Local` runs the same reads there.
+
 ### Test
 ```powershell
 npm ci; npm test; npm run check
@@ -332,13 +353,13 @@ CI runs the same on every pull request, plus a parse of every PowerShell script,
 (`tools/Export-C360Public.ps1` dry run), a demo container smoke test, a dependency audit and a secret scan.
 Unit tests cover certificate parsing, key linking, merging, posture grades, CRL and OCSP parsing against a generated
 test PKI (`tests/fixtures/pki/make-pki-fixtures.sh`, no private keys kept), renewals and agent trust, revocation
-matching, secrets, the troubleshooting map, the test API, sign-in (token checks, MFA, group, fail closed), https certificate reload,
+matching, secrets, the AD CS audit rules and evidence hash, the troubleshooting map, the test API, sign-in (token checks, MFA, group, fail closed), https certificate reload,
 the read-only public demo, the page guides, and that every button uses the busy feedback (`tests/busy.test.mjs`).
 
 ## Status and roadmap
 - Live: New hire, Expiry, Posture, Issued, HSM, Allocations, Discovery (CT shadow certificates and TLS sweep), Secrets,
   Collectors, Renewals (agent, Defender Live Response, manual), Revocations (read-only ServiceNow), Certificate and
-  Issuer tests, Troubleshooting, Windows host runner, "About this page" guides, busy feedback on every button.
+  Issuer tests, Troubleshooting, AD CS hardening (ESC paths, KB5005413, SOC 2 evidence), Windows host runner, "About this page" guides, busy feedback on every button.
 - Live: Entra ID sign-in with MFA (on by default, fail closed); https on the LAN with a Let's Encrypt certificate that
   renews and reloads by itself; Let's Encrypt from the container; Let's Encrypt for public Azure Container Apps with
   automatic renewal.

@@ -67,12 +67,14 @@ test('CT-log rows link to an HSM key through pubkey_sha256 without any DER', () 
 });
 
 test('status: Revoked from any source wins; Expiring within 30 days; Expired after', () => {
-  const later = d => new Date(NOW.getTime() + d * 86400000);
+  // Days counted from the fixture's own expiry date, so the test does not start failing as the calendar moves on.
+  const end = Date.parse(new X509Certificate(Buffer.from(L1, 'base64')).validTo);
+  const at = d => new Date(end + d * 86400000);
   const mk = status => [env('a', { certificates: [{ der: L1, status }] })];
-  assert.equal(buildInventory(mk('Revoked'), NOW).certificates[0].status, 'Revoked');
-  assert.equal(buildInventory(mk(null), later(185)).certificates[0].status, 'Expiring');
-  assert.equal(buildInventory(mk(null), later(400)).certificates[0].status, 'Expired');
-  assert.equal(buildInventory(mk(null), NOW).certificates[0].status, 'Valid');
+  assert.equal(buildInventory(mk('Revoked'), at(-100)).certificates[0].status, 'Revoked');
+  assert.equal(buildInventory(mk(null), at(-15)).certificates[0].status, 'Expiring');
+  assert.equal(buildInventory(mk(null), at(30)).certificates[0].status, 'Expired');
+  assert.equal(buildInventory(mk(null), at(-100)).certificates[0].status, 'Valid');
 });
 
 test('newest envelope per collector+host replaces the older snapshot', () => {
