@@ -32,6 +32,9 @@ async function load() {
   state.inv = await res.json();
   try { const r = await (await fetch('/api/renewals')).json(); state.renewals = r.renewals || []; state.serverUrl = r.serverUrl; state.agentScript = r.agentScript; } catch { state.renewals = []; }
   try { state.agents = (await (await fetch('/api/agents')).json()).agents || []; } catch { state.agents = []; }
+  await loadAdcsExtras();
+  await loadDetections();
+  try { state.collect = await (await fetch('/api/collect')).json(); } catch { state.collect = null; }
   $('generated').textContent = `Built ${new Date(state.inv.generatedAt).toLocaleString()}`;
   const providers = Object.keys(state.inv.summary.byProvider || {}).sort();
   const sel = $('source'), cur = sel.value;
@@ -575,34 +578,42 @@ function adcsTiles() {
     t(s.medium + s.low, 'Medium and low', s.medium ? 'warn' : ''),
     t(`${s.riskyTemplates} of ${s.published}`, 'Published templates with an attack path', s.riskyTemplates ? 'bad' : 'ok'),
     t(`${s.controlsPass} of ${s.controls}`, 'Relay and CA controls passing', s.controlsFail ? 'warn' : 'ok'),
-    t(s.cas, `CA${s.cas === 1 ? '' : 's'} in ${s.forest || 'the forest'}${s.domains > 1 ? ` (${s.domains} domains)` : ''}`));
+    s.forests > 1 ? t(s.cas, `CAs in ${s.forests} forests (${s.forest})`)
+      : t(s.cas, `CA${s.cas === 1 ? '' : 's'} in ${s.forest || 'the forest'}${s.domains > 1 ? ` (${s.domains} domains)` : ''}`));
 }
 function renderAdcs() {
   const a = state.inv.adcs;
   const runs = state.inv.collectors.filter(c => c.collector === 'adcsaudit');
-  const problems = runs.filter(c => c.errors.length).map(c => el('div', { class: 'empty s-Expired' }, `AD CS audit on ${c.host}: ${c.errors.join(' | ')}`));
+  const problems = runs.filter(c => c.errors.length).map(c => el('div', { class: 'empty s-Expired' }, `AD CS audit on ${c.host}${c.scope ? ` (${c.scope})` : ''}: ${c.errors.join(' | ')}`));
   if (!a) {
     return el('div', {}, ...problems, el('div', { class: 'empty' },
       el('p', {}, 'No AD CS audit has reported yet.'),
-      el('p', {}, `Run it on ${state.hostName} (the computer that runs the c360 container and the CA VM), in PowerShell 7 as administrator, from the c360 folder:`),
+      el('p', {}, 'Add the CA on the ', linkButton('AD CS targets', () => go('adcstargets')), ' page; it is audited within 15 minutes. Or run the audit now on ', state.hostName, ' (the computer that runs the c360 container and the CA VMs), in PowerShell 7 as administrator, from the c360 folder:'),
       el('p', {}, el('code', {}, 'pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1'), ' ', copyButton('pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1')),
       el('p', { class: 'small' }, 'It reads the certificate templates and CA settings (read-only) and writes adcsaudit-<computer>.json into the inbox. Add -Install to run it every day.')));
   }
   const s = a.summary;
   const q = r => matches(r);
-  const findings = a.findings.filter(f => q([f.esc, f.object, f.displayName, f.title, f.principals, f.detail].join(' ')));
-  const controls = a.controls.filter(c => q([c.ca, c.title, c.detail, c.control].join(' ')));
-  const templates = a.templates.filter(t => q([t.name, t.displayName, ...t.esc, ...t.enroll.map(p => p.label)].join(' ')));
+  const findings = a.findings.filter(f => q([f.forest, f.esc, f.object, f.displayName, f.title, f.principals, f.detail].join(' ')));
+  const controls = a.controls.filter(c => q([c.forest, c.ca, c.title, c.detail, c.control].join(' ')));
+  const templates = a.templates.filter(t => q([t.forest, t.name, t.displayName, ...t.esc, ...t.enroll.map(p => p.label)].join(' ')));
   const yn = v => (v ? 'yes' : 'no');
+  const many = (a.forests || []).length > 1;
+  const caList = cas => cas.map(c => `${c.name}${c.local ? '' : ' (AD settings only)'}`).join(', ') || 'no CA found';
+  const forestCol = many ? [{ key: 'forest', label: 'Forest', values: r => r.forest }] : [];
+  const evidence = [el('a', { href: '/api/adcs/evidence.json', download: '' }, 'Download SOC 2 evidence (JSON with SHA-256)'), ' · ', el('a', { href: '/api/adcs/evidence.csv', download: '' }, 'CSV')];
+  const header = many
+    ? el('div', { class: 'small pad' }, el('p', {}, `${a.forests.length} forests audited. Read-only: nothing on any CA was changed. `, ...evidence),
+      ...a.forests.map(f => el('p', {}, `Forest ${f.name}: last audit ${new Date(f.collectedAt).toLocaleString()} by ${f.host}${f.collectedFrom ? ` (read on ${f.collectedFrom})` : ''}. CAs: ${caList(a.cas.filter(c => c.forest === f.name))}.`)))
+    : el('p', { class: 'small pad' }, `Last audit: ${new Date(s.collectedAt).toLocaleString()} by ${s.host}${a.collectedFrom ? ` (read on ${a.collectedFrom})` : ''}. Forest ${s.forest || 'unknown'}: ${caList(a.cas)}. Read-only: nothing on the CA was changed. `, ...evidence);
   return el('div', {},
-    el('p', { class: 'small pad' }, `Last audit: ${new Date(s.collectedAt).toLocaleString()} by ${s.host}${a.collectedFrom ? ` (read on ${a.collectedFrom})` : ''}. Forest ${s.forest || 'unknown'}: ${a.cas.map(c => `${c.name}${c.local ? '' : ' (AD settings only)'}`).join(', ') || 'no CA found'}. Read-only: nothing on the CA was changed. `,
-      el('a', { href: '/api/adcs/evidence.json', download: '' }, 'Download SOC 2 evidence (JSON with SHA-256)'), ' · ',
-      el('a', { href: '/api/adcs/evidence.csv', download: '' }, 'CSV')),
+    header,
     ...problems,
     el('h2', { class: 'pad' }, 'Findings'),
     grid('adcs-findings', findings, [
       { key: 'sev', label: 'Severity', values: f => f.severity, sort: f => SEV_ORDER[f.severity], cell: f => sevBadge(f.severity) },
       { key: 'esc', label: 'Attack path', values: f => f.esc, sort: f => f.esc.replace(/\d+/, d => d.padStart(2, '0')) },
+      ...forestCol,
       { key: 'object', label: 'Template or CA', values: f => f.displayName || f.object },
       { key: 'title', label: 'What is wrong', values: f => f.title },
       { key: 'who', label: 'Who can use it', values: f => f.principals || '' },
@@ -611,6 +622,7 @@ function renderAdcs() {
     el('h2', { class: 'pad' }, 'NTLM relay mitigations (KB5005413) and CA settings'),
     grid('adcs-controls', controls, [
       { key: 'status', label: 'Status', values: c => CONTROL_STATUS[c.status][0], sort: c => CONTROL_ORDER[c.status], cell: controlBadge },
+      ...forestCol,
       { key: 'ca', label: 'CA', values: c => c.ca },
       { key: 'check', label: 'Check', values: c => c.title },
       { key: 'detail', label: 'Found', values: c => c.detail, cell: c => el('span', { class: 'small' }, c.detail) }
@@ -618,6 +630,7 @@ function renderAdcs() {
     el('h2', { class: 'pad' }, 'Certificate templates'),
     grid('adcs-templates', templates, [
       { key: 'name', label: 'Template', values: t => t.displayName },
+      ...forestCol,
       { key: 'esc', label: 'Attack paths', values: t => (t.esc.length ? t.esc : ['none']), cell: t => (t.esc.length ? el('span', {}, t.esc.map(e => badge(e, t.published ? 'g-bad' : 'g-info'))) : el('span', { class: 'small' }, 'none')) },
       { key: 'cas', label: 'Published on', values: t => (t.cas.length ? t.cas : ['not published']) },
       { key: 'auth', label: 'Can log on', values: t => yn(t.clientAuth) },
@@ -625,28 +638,380 @@ function renderAdcs() {
       { key: 'approval', label: 'Approval or signature', values: t => (t.approval ? 'manager approval' : t.signatures ? 'signature' : 'none') },
       { key: 'enroll', label: 'Enroll', values: t => (t.enroll.length ? t.enroll.map(p => p.label) : ['admins only']), cell: t => el('span', { class: 'small' }, t.enroll.map(p => p.label).join(', ') || 'admins only') }
     ], showAdcsTemplate, 'No templates match.'),
-    el('p', { class: 'small pad' }, 'Not checked from here: domain controller certificate mapping (StrongCertificateBindingEnforcement, ESC9/ESC10), LDAP signing and channel binding, and the settings of CAs other than the one the audit runs on (only their Active Directory objects are read).'));
+    el('p', { class: 'small pad' }, 'Not checked from here: domain controller certificate mapping (StrongCertificateBindingEnforcement, ESC9/ESC10), LDAP signing and channel binding, and the registry and IIS settings of CAs the audit does not run on (only their Active Directory objects are read). To audit another CA or forest, add it on the AD CS targets page.'));
 }
 function showAdcsFinding(f) {
   detail(`${f.esc}: ${f.title}`, [
-    ['Severity', sevBadge(f.severity)], [f.objectType === 'template' ? 'Template' : 'Object', f.displayName ? `${f.displayName} (${f.object})` : f.object],
+    ['Severity', sevBadge(f.severity)], ['Forest', f.forest], [f.objectType === 'template' ? 'Template' : 'Object', f.displayName ? `${f.displayName} (${f.object})` : f.object],
     ['Published on', f.objectType === 'template' ? (f.cas.length ? f.cas.join(', ') : 'not published') : null], ['Who can use it', f.principals],
     ['What c360 found', f.detail], ['How to fix', f.fix], ['MITRE ATT&CK', f.mitre],
     ['Reference', f.reference ? el('a', { href: f.reference, target: '_blank', rel: 'noopener noreferrer' }, f.reference) : null]
   ], [el('p', { class: 'small' }, 'c360 only reports. Make the change in your normal change process, then run the audit again to confirm the finding is gone.')]);
 }
 function showAdcsControl(c) {
-  detail(c.title, [['Status', controlBadge(c)], ['CA', c.ca], ['Found', c.detail], ['How to fix', c.fix],
+  detail(c.title, [['Status', controlBadge(c)], ['Forest', c.forest], ['CA', c.ca], ['Found', c.detail], ['How to fix', c.fix],
     ['Reference', c.reference ? el('a', { href: c.reference, target: '_blank', rel: 'noopener noreferrer' }, c.reference) : null]]);
 }
 function showAdcsTemplate(t) {
-  const fs = state.inv.adcs.findings.filter(f => f.objectType === 'template' && f.object === t.name);
-  detail(t.displayName, [['Name', t.name], ['Schema version', t.schemaVersion], ['Published on', t.cas.join(', ') || 'not published'],
+  const fs = state.inv.adcs.findings.filter(f => f.objectType === 'template' && f.object === t.name && f.forest === t.forest);
+  detail(t.displayName, [['Name', t.name], ['Forest', t.forest], ['Schema version', t.schemaVersion], ['Published on', t.cas.join(', ') || 'not published'],
     ['EKUs', t.ekus.join(', ') || 'none (any purpose)'], ['Can log on to AD', t.clientAuth ? 'yes' : 'no'], ['Requester names the subject', t.suppliesSubject ? 'yes' : 'no'],
     ['Manager approval', t.approval ? 'yes' : 'no'], ['Authorized signatures', t.signatures ? 'yes' : 'no'], ['Private key exportable', t.exportable ? 'yes' : 'no'],
     ['Enroll', t.enroll.map(p => `${p.label}${p.cls === 'broad' ? ' (everyone in it)' : ''}`).join(', ') || 'admins only'],
     ['Can edit (non-admins)', t.write.map(p => `${p.label} (${p.rights.join(', ')})`).join('; ') || 'nobody'],
     ['Findings', fs.length ? el('div', {}, fs.map(f => el('div', {}, linkButton(`${f.esc}: ${f.title}`, () => showAdcsFinding(f))))) : 'none']]);
+}
+
+// ---- AD CS audit reporting: issued certificates review, CA hierarchy and health, findings tracker + SOC 2 report, targets ----
+// All read-only against the CAs. Data: state.inv.adcs (review, health), /api/adcs/tracker and /api/adcs/targets.
+const HEALTH_STATUS = { fail: ['Fail', 'g-bad'], warn: ['Warn', 'g-warn'], pass: ['Pass', 'g-ok'], info: ['Note', ''] };
+const HEALTH_ORDER = { fail: 0, warn: 1, info: 2, pass: 3 };
+const healthBadge = s => badge(HEALTH_STATUS[s][0], HEALTH_STATUS[s][1]);
+const TRACK_CLASS = { Open: 'g-bad', 'In progress': 'g-warn', 'Risk accepted': 'g-info', Fixed: 'g-ok' };
+const TRACK_ORDER = { Open: 0, 'In progress': 1, 'Risk accepted': 2, Fixed: 3 };
+const tile = (v, l, cls = '') => el('div', { class: `tile ${cls}` }, el('div', { class: 'n' }, v ?? '–'), el('div', { class: 'l' }, l));
+const noAdcs = () => el('div', { class: 'empty' }, el('p', {}, 'No AD CS audit has reported yet.'),
+  el('p', {}, 'Add the CA on the AD CS targets page, or wait for the next run.'), el('p', {}, linkButton('Open AD CS targets', () => go('adcstargets'))));
+const adcsMany = () => (state.inv.adcs?.forests || []).length > 1;
+async function loadAdcsExtras() {
+  try { state.tracker = await (await fetch('/api/adcs/tracker')).json(); } catch { state.tracker = null; }
+  try { state.targets = await (await fetch('/api/adcs/targets')).json(); } catch { state.targets = null; }
+}
+
+// ---- Item 1: issued certificates review ----
+function adcsIssuedTiles() {
+  const s = state.inv.adcs?.summary?.review;
+  if (!s) { $('tiles').replaceChildren(tile('none', 'Issued certificates reviewed yet')); return; }
+  $('tiles').replaceChildren(tile(s.certificates, `Certificates reviewed on ${s.cas} CA${s.cas === 1 ? '' : 's'}`), tile(s.valid, 'Still valid'), tile(s.logon, 'Valid and can log on to AD'),
+    tile(s.flagged, 'Valid and flagged', s.flagged ? 'warn' : 'ok'), tile(s.critical, 'Critical findings', s.critical ? 'bad' : 'ok'), tile(s.high, 'High findings', s.high ? 'bad' : ''));
+}
+function renderAdcsIssued() {
+  const a = state.inv.adcs;
+  if (!a?.review) return noAdcs();
+  const rv = a.review, many = adcsMany();
+  const forestCol = many ? [{ key: 'forest', label: 'Forest', values: r => r.forest }] : [];
+  const findings = rv.findings.filter(f => matches([f.forest, f.title, f.object, f.principals, f.detail].join(' ')));
+  const rows = rv.rows.filter(r => (state.issuedAll || r.flags.length) && matches([r.forest, r.ca, r.id, r.requester, r.caller, r.template, r.subject, ...r.sans, ...r.flags.map(f => f.label)].join(' ')));
+  const toggle = el('button', { type: 'button', onclick: () => { state.issuedAll = !state.issuedAll; render(); } }, state.issuedAll ? 'Show flagged only' : `Show all ${rv.rows.length} certificates`);
+  return el('div', {},
+    el('div', { class: 'small pad' }, ...rv.perCa.map(p => el('p', {}, `${p.ca} (${p.forest}): ${p.certificates} issued certificates that are valid or expired in the last ${p.days} days, read ${new Date(p.collectedAt).toLocaleString()}${p.truncated ? ' (cut at the row limit: raise -IssuedMax)' : ''}.`)),
+      rv.missing.length ? el('p', {}, `No CA database read for: ${rv.missing.join(', ')} (the audit could read Active Directory there, not the CA itself).`) : null,
+      el('p', {}, 'Read-only view of each CA database. Revoking a certificate stays a change you make on the CA with approval.')),
+    el('h2', { class: 'pad' }, 'Findings'),
+    grid('adcs-issued-findings', findings, [
+      { key: 'sev', label: 'Severity', values: f => f.severity, sort: f => SEV_ORDER[f.severity], cell: f => sevBadge(f.severity) },
+      ...forestCol,
+      { key: 'title', label: 'What was issued', values: f => f.title },
+      { key: 'object', label: 'Certificate or template', values: f => f.object },
+      { key: 'who', label: 'Requester', values: f => f.principals || '' },
+      { key: 'n', label: 'Certificates', values: f => String((f.requests || []).length), sort: f => (f.requests || []).length, num: true }
+    ], f => detail(f.title, [['Severity', sevBadge(f.severity)], ['Forest', f.forest], ['CA', f.ca], ['What c360 found', f.detail], ['Requests', (f.requests || []).join(', ')], ['How to respond', f.fix], ['MITRE ATT&CK', f.mitre],
+      ['Reference', f.reference ? el('a', { href: f.reference, target: '_blank', rel: 'noopener noreferrer' }, f.reference) : null]]), 'Nothing flagged among the valid certificates.'),
+    el('h2', { class: 'pad' }, state.issuedAll ? 'All reviewed certificates' : 'Flagged certificates', ' ', toggle),
+    grid('adcs-issued', rows, [
+      { key: 'sev', label: 'Severity', values: r => r.severity || 'none', sort: r => (r.severity ? SEV_ORDER[r.severity] : 9), cell: r => (r.severity ? sevBadge(r.severity) : el('span', { class: 'small' }, 'none')) },
+      { key: 'id', label: 'Request', values: r => String(r.id), sort: r => r.id, num: true },
+      ...forestCol,
+      { key: 'ca', label: 'CA', values: r => r.ca },
+      { key: 'req', label: 'Requester', values: r => r.requester || '' },
+      { key: 'tpl', label: 'Template', values: r => r.template },
+      { key: 'name', label: 'Subject and SAN', values: r => [r.subjectCn, ...r.sans].filter(Boolean).join('; '), cell: r => el('span', { class: 'small' }, [r.subjectCn, ...r.sans].filter(Boolean).join('; ')) },
+      { key: 'auth', label: 'Can log on', values: r => (r.auth ? 'yes' : 'no') },
+      { key: 'exp', label: 'Expires', values: r => day(r.notAfter), sort: r => r.notAfter || '', cell: r => el('span', { class: r.valid ? '' : 'small' }, `${day(r.notAfter)}${r.valid ? '' : ' (expired)'}`) },
+      { key: 'why', label: 'Why flagged', values: r => (r.flags.length ? r.flags.map(f => f.label) : ['not flagged']), cell: r => el('span', { class: 'small' }, r.flags.map(f => f.label).join('; ') || 'not flagged') }
+    ], showIssuedRow, state.issuedAll ? 'No certificates in the review window.' : 'No flagged certificates. Use the button above to see every reviewed certificate.'));
+}
+function showIssuedRow(r) {
+  detail(`Request ${r.id} on ${r.ca}`, [['Severity', r.severity ? sevBadge(r.severity) : 'not flagged'], ['Forest', r.forest], ['Requester', r.requester], ['Submitted by', r.caller !== r.requester ? r.caller : null],
+    ['Template', r.template], ['Subject', r.subject], ['SAN', r.sans.join(', ')], ['Can log on to AD', r.auth ? 'yes' : 'no'], ['SID security extension', r.sidExtension ? 'yes' : 'no'],
+    ['SAN request attribute', r.sanAttribute], ['Valid', `${day(r.notBefore)} to ${day(r.notAfter)}${r.valid ? '' : ' (expired)'}`], ['Serial', r.serial], ['Thumbprint', r.thumbprint],
+    ['Why flagged', r.flags.length ? el('div', {}, r.flags.map(f => el('div', {}, sevBadge(f.severity), ' ', f.label))) : 'not flagged']],
+  [el('p', { class: 'small' }, 'To revoke: certsrv.msc on the CA > Issued Certificates > this request > All Tasks > Revoke Certificate, with change approval. c360 never revokes.')]);
+}
+
+// ---- Item 2: CA hierarchy and health ----
+function adcsHealthTiles() {
+  const s = state.inv.adcs?.summary?.health;
+  if (!s) { $('tiles').replaceChildren(tile('none', 'CA health checked yet')); return; }
+  $('tiles').replaceChildren(tile(s.cas, 'CA certificates in the hierarchy'), tile(s.fail, 'Failing checks', s.fail ? 'bad' : 'ok'), tile(s.warn, 'Warnings', s.warn ? 'warn' : ''),
+    tile(`${s.pass} of ${s.checks}`, 'Checks passing'), tile(s.expiringSoon, 'CA certificates expiring within a year', s.expiringSoon ? 'warn' : 'ok'));
+}
+function hierarchyTree(nodes) {
+  const kids = p => nodes.filter(n => n.parent === p);
+  const tops = nodes.filter(n => !n.parent || !nodes.some(m => m.thumbprint === n.parent));
+  const item = n => el('li', {},
+    badge(n.role === 'root' ? (n.offline ? 'Offline root' : 'Root') : n.role === 'issuing' ? 'Issuing CA' : 'Intermediate', n.role === 'issuing' ? 'g-info' : ''), ' ',
+    linkButton(n.name, () => showCaNode(n)), ' ',
+    el('span', { class: 'small' }, `valid to ${day(n.notAfter)} (${n.daysLeft} days), ${n.keyAlgorithm || ''} ${n.keySize || ''}${n.inNtAuth ? ', in NTAuth' : ''}${n.inRootStore ? ', trusted root in AD' : ''}${n.current ? ', audited CA' : ''}`),
+    kids(n.thumbprint).length ? el('ul', {}, kids(n.thumbprint).map(item)) : null);
+  return el('ul', { class: 'ca-tree' }, tops.map(item));
+}
+function showCaNode(n) {
+  detail(n.name, [['Role', n.role + (n.offline ? ' (offline: no enrollment service in AD)' : '')], ['Subject', n.subject], ['Issued by', n.parentName || 'itself (root)'], ['Valid', `${day(n.notBefore)} to ${day(n.notAfter)} (${n.daysLeft} days left)`],
+    ['Key', `${n.keyAlgorithm || ''} ${n.keySize || ''}`], ['Signature', n.signatureAlgorithm], ['Thumbprint', n.thumbprint], ['Where seen', n.where.join(', ')],
+    ['CRL addresses (CDP)', n.cdp.join(', ')], ['AIA', n.aia.map(x => `${x.method}: ${x.url}`).join(', ')]]);
+}
+function renderAdcsHealth() {
+  const a = state.inv.adcs;
+  if (!a?.health) return noAdcs();
+  const many = adcsMany();
+  const checks = a.health.checks.filter(c => matches([c.forest, c.ca, c.title, c.detail].join(' ')));
+  return el('div', {},
+    ...a.health.forests.map(f => el('div', { class: 'pad' },
+      el('h2', {}, `${f.forest}: CA hierarchy`),
+      el('p', { class: 'small' }, f.ca ? `Audited CA: ${f.ca} (${f.type || 'type unknown'}). Key storage: ${f.keyProvider || 'unknown'}${f.keyStorage ? ` (${f.keyStorage})` : ''}. CRL schedule: ${f.crlSchedule || 'unknown'}.${f.maxIssuedDays ? ` Longest issued validity: ${f.maxIssuedDays} days.` : ''} Read ${new Date(f.collectedAt).toLocaleString()}.`
+        : 'Only Active Directory was read in this forest (no CA registry): add the CA itself as a target to see its health.'),
+      f.hierarchy.length ? hierarchyTree(f.hierarchy) : el('p', { class: 'small' }, 'No CA certificates found in Active Directory.'),
+      f.roles?.some(r => r.holders.length) ? el('div', {}, el('h3', {}, `Who holds which role on ${f.ca}`),
+        el('table', { class: 'nh-table' }, el('thead', {}, el('tr', {}, el('th', {}, 'Role'), el('th', {}, 'Held by'))),
+          el('tbody', {}, f.roles.filter(r => r.holders.length).map(r => el('tr', {}, el('td', {}, r.label), el('td', { class: 'small' }, r.holders.join(', '))))))) : null)),
+    el('h2', { class: 'pad' }, 'Health checks'),
+    grid('adcs-health', checks, [
+      { key: 'status', label: 'Status', values: c => HEALTH_STATUS[c.status][0], sort: c => HEALTH_ORDER[c.status], cell: c => healthBadge(c.status) },
+      { key: 'sev', label: 'Severity', values: c => c.severity || '', sort: c => (c.severity ? SEV_ORDER[c.severity] : 9), cell: c => (c.severity ? sevBadge(c.severity) : '') },
+      ...(many ? [{ key: 'forest', label: 'Forest', values: c => c.forest }] : []),
+      { key: 'check', label: 'Check', values: c => c.title },
+      { key: 'found', label: 'Found', values: c => c.detail, cell: c => el('span', { class: 'small' }, c.detail) }
+    ], c => detail(c.title, [['Status', healthBadge(c.status)], ['Severity', c.severity ? sevBadge(c.severity) : null], ['Forest', c.forest], ['CA or address', c.ca], ['Found', c.detail], ['How to fix', c.fix],
+      ['Reference', c.reference ? el('a', { href: c.reference, target: '_blank', rel: 'noopener noreferrer' }, c.reference) : null]]), 'No checks match.'),
+    el('p', { class: 'small pad' }, 'Addresses are fetched from the audited CA itself. A client on another network can still fail where the CA succeeds: test one certificate end to end on the Certificate test page.'));
+}
+
+// ---- Item 3: findings tracker, trend and SOC 2 audit report ----
+function adcsFindingsTiles() {
+  const s = state.tracker?.summary;
+  if (!s) { $('tiles').replaceChildren(tile('none', 'Tracked findings yet')); return; }
+  $('tiles').replaceChildren(tile(s.open, 'Open findings', s.open ? 'warn' : 'ok'), tile(s.critical, 'Open critical', s.critical ? 'bad' : 'ok'), tile(s.high, 'Open high', s.high ? 'bad' : ''),
+    tile(s.inProgress, 'In progress'), tile(s.accepted, 'Risk accepted'), tile(s.fixed30, 'Fixed in 30 days (verified)', s.fixed30 ? 'ok' : ''), tile(s.medianDaysToFix ?? '–', 'Median days to fix'));
+}
+const SVGNS = 'http://www.w3.org/2000/svg';
+function svgEl(tag, attrs = {}, text) { const n = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (text !== undefined) n.textContent = text; return n; }
+function trendChart(trend) {
+  const pts = (trend || []).slice(-90);
+  if (!pts.length) return el('p', { class: 'small' }, 'No trend yet: one point is added each day an audit runs.');
+  const W = 720, H = 200, L = 34, R = 10, T = 22, B = 24;
+  const max = Math.max(1, ...pts.map(p => p.open));
+  const x = i => L + (pts.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (pts.length - 1));
+  const y = v => H - B - (v * (H - T - B)) / max;
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, class: 'trend', role: 'img', 'aria-label': `Open AD CS findings per day, last ${pts.length} day(s)` });
+  for (const v of [0, Math.round(max / 2), max]) { svg.append(svgEl('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), class: 'grid-line' }), svgEl('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end', class: 'axis' }, String(v))); }
+  const series = [['critical', 'sev-critical'], ['high', 'sev-high'], ['medium', 'sev-medium'], ['low', 'sev-low'], ['open', 'sev-open']];
+  series.forEach(([k, cls], i) => {
+    svg.append(svgEl('polyline', { class: `line ${cls}`, points: pts.map((p, j) => `${x(j).toFixed(1)},${y(p[k] || 0).toFixed(1)}`).join(' ') }));
+    svg.append(svgEl('text', { x: L + i * 96, y: 12, class: `legend ${cls}` }, `■ ${k === 'open' ? 'all open' : k}`));
+  });
+  svg.append(svgEl('text', { x: L, y: H - 6, class: 'axis' }, pts[0].date), svgEl('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'axis' }, pts[pts.length - 1].date));
+  return svg;
+}
+function renderAdcsFindings() {
+  const tr = state.tracker;
+  if (!tr) return el('div', { class: 'empty' }, 'The findings tracker did not load. Press Refresh.');
+  if (!tr.items.length) return noAdcs();
+  const many = new Set(tr.items.map(i => i.forest)).size > 1;
+  const items = tr.items.filter(i => matches([i.forest, i.title, i.object, i.owner, i.status, i.check, i.note].join(' ')));
+  const SRC = { hardening: 'Hardening', control: 'Relay control', issued: 'Issued certificate', health: 'CA health' };
+  return el('div', {},
+    el('div', { class: 'pad' },
+      el('p', {}, el('a', { href: '/api/adcs/report.html', target: '_blank', rel: 'noopener' }, 'Open the SOC 2 audit report'), ' · ',
+        el('a', { href: '/api/adcs/evidence-pack.zip', download: '' }, 'Download the evidence pack (zip: report, CSV and JSON files, SHA256SUMS)')),
+      el('p', { class: 'small' }, 'Every finding from the AD CS pages lands here with an owner and the exact fix. Fixed is set only by the audit: when a newer audit no longer finds it, the item closes with that audit as its closed date, and reopens if it comes back.'),
+      el('h2', {}, 'Open findings over time'), trendChart(tr.trend)),
+    el('h2', { class: 'pad' }, 'Findings'),
+    grid('adcs-tracker', items, [
+      { key: 'sev', label: 'Severity', values: i => i.severity, sort: i => SEV_ORDER[i.severity], cell: i => sevBadge(i.severity) },
+      { key: 'status', label: 'Status', values: i => i.status, sort: i => TRACK_ORDER[i.status], cell: i => badge(i.status, TRACK_CLASS[i.status] || '') },
+      ...(many ? [{ key: 'forest', label: 'Forest', values: i => i.forest }] : []),
+      { key: 'src', label: 'From', values: i => SRC[i.source] || i.source },
+      { key: 'title', label: 'Finding', values: i => i.title },
+      { key: 'object', label: 'Object', values: i => i.object },
+      { key: 'owner', label: 'Owner', values: i => i.owner },
+      { key: 'first', label: 'First seen', values: i => day(i.firstSeen), sort: i => i.firstSeen || '' },
+      { key: 'closed', label: 'Closed', values: i => day(i.closedAt), sort: i => i.closedAt || '' }
+    ], showTracked, 'No findings match.'));
+}
+function showTracked(i) {
+  const owner = el('input', { type: 'text', value: i.owner, 'aria-label': 'Owner', size: '24', maxlength: '100' });
+  const status = el('select', { 'aria-label': 'Status' }, ...['Open', 'In progress', 'Risk accepted'].map(s => el('option', { value: s }, s)));
+  status.value = i.status === 'Fixed' ? 'Open' : i.status;
+  const note = el('textarea', { 'aria-label': 'Note', rows: '3', cols: '40', maxlength: '1000', placeholder: 'Ticket, decision, or for Risk accepted: who accepted it, why, until when' });
+  note.value = i.note || '';
+  const save = el('button', { type: 'button', onclick: () => withBusy(save, 'Saving…', async () => {
+    const body = { owner: owner.value, note: note.value };
+    if (i.status !== 'Fixed') body.status = status.value;
+    const next = await postJson(`/api/adcs/tracker/${encodeURIComponent(i.id)}`, body);
+    await loadAdcsExtras(); render(); showTracked(next);
+  }) }, 'Save');
+  detail(i.title, [['Severity', sevBadge(i.severity)], ['Status', badge(i.status, TRACK_CLASS[i.status] || '')], ['Forest', i.forest], ['Object', i.object], ['Check', i.check],
+    ['What c360 found', i.detail], ['Exact fix', i.fix], ['Owner', i.owner], ['First seen', i.firstSeen ? new Date(i.firstSeen).toLocaleString() : null], ['Last seen', i.lastSeen ? new Date(i.lastSeen).toLocaleString() : null],
+    ['Closed', i.closedAt ? `${new Date(i.closedAt).toLocaleString()} (${i.closedBy})` : null], ['Note', i.note],
+    ['Reference', i.reference ? el('a', { href: i.reference, target: '_blank', rel: 'noopener noreferrer' }, i.reference) : null],
+    ['History', el('div', {}, i.history.map(h => el('div', { class: 'small' }, `${new Date(h.at).toLocaleString()} ${h.by}: ${h.status}${h.note ? ` (${h.note})` : ''}`)))]],
+  [el('div', { class: 'renew' }, el('h3', {}, 'Update'),
+    el('div', { class: 'row' }, el('label', {}, 'Owner ', owner), i.status === 'Fixed' ? el('span', { class: 'small' }, 'Fixed (verified by the audit)') : el('label', {}, 'Status ', status)),
+    el('div', { class: 'row' }, note), el('div', {}, save))]);
+}
+
+// ---- Detections: hunting rules for certificate, private key and app credential abuse, mapped to MITRE ATT&CK.
+// Read-only towards Defender and Entra (server/detections.mjs); people set status, notes and suppressions here.
+const ALERT_CLASS = { New: 'g-bad', Investigating: 'g-warn', 'False positive': '', Resolved: 'g-ok' };
+const ALERT_ORDER = { New: 0, Investigating: 1, Resolved: 2, 'False positive': 3 };
+const RUN_LABEL = { ok: ['Running', 'g-ok'], permission: ['Needs permission', 'g-warn'], error: ['Failing', 'g-bad'], off: ['Not running', ''] };
+const SOURCE_LABEL = { defender: 'Defender advanced hunting', entra: 'Entra audit log', inventory: 'c360 inventory' };
+const runBadge = r => badge(RUN_LABEL[r.state]?.[0] || r.state, RUN_LABEL[r.state]?.[1] || '');
+const mitreLink = id => el('a', { href: `https://attack.mitre.org/techniques/${id.replace('.', '/')}/`, target: '_blank', rel: 'noopener noreferrer' }, id);
+async function loadDetections() {
+  try { const r = await fetch('/api/detections'); state.detections = r.ok ? await r.json() : null; } catch { state.detections = null; }
+}
+function detectionTiles() {
+  const d = state.detections?.summary;
+  if (!d) { $('tiles').replaceChildren(tile('–', 'Detections did not load')); return; }
+  $('tiles').replaceChildren(tile(d.open, 'Open alerts', d.open ? 'warn' : 'ok'), tile(d.highOrCritical, 'Open, high or critical', d.highOrCritical ? 'bad' : ''),
+    tile(d.new, 'New, not yet looked at', d.new ? 'warn' : ''), tile(`${d.running} of ${d.rules}`, 'Rules running', d.running === d.rules ? 'ok' : 'warn'),
+    tile(d.needPermission, 'Rules waiting for a permission', d.needPermission ? 'warn' : ''), tile(d.failing, 'Rules failing', d.failing ? 'bad' : ''),
+    tile(`${d.techniquesRunning} of ${d.techniques}`, 'MITRE ATT&CK techniques watched'), tile(d.suppressed, 'Alerts suppressed (tuned out)'));
+}
+function renderDetections() {
+  const d = state.detections;
+  if (!d) return el('div', { class: 'empty' }, 'Detections did not load. Press Refresh.');
+  const showSup = Boolean(state.showSuppressed);
+  const alerts = d.alerts.filter(a => (showSup || !a.suppressed) && matches([a.rule, a.ruleId, a.entity.name, a.actor, a.summary, a.status, a.note, ...a.mitre].join(' ')));
+  const waiting = d.rules.filter(r => r.run.state === 'permission');
+  const supToggle = el('input', { type: 'checkbox' });
+  supToggle.checked = showSup;
+  supToggle.addEventListener('change', () => { state.showSuppressed = supToggle.checked; render(); });
+  return el('div', {},
+    el('div', { class: 'pad' },
+      el('p', {}, d.collectedAt ? `Last detection run ${new Date(d.collectedAt).toLocaleString()} on ${d.collectedOn}. Rules look back one day and run with every collection.` : 'The detections collector has not run yet. It runs with the hourly collection, or press Run collectors now on the Collectors page.'),
+      waiting.length ? el('div', { class: 'cmd' }, el('p', {}, `${waiting.length} rule${waiting.length === 1 ? ' waits' : 's wait'} for a read-only Microsoft Graph permission on the collector app (${[...new Set(waiting.map(r => r.permission))].join(' and ')}). On ${state.hostName}, in PowerShell 7, as a Global Administrator or Privileged Role Administrator, from the c360 folder:`),
+        cmdBox(state.hostName, `pwsh -File .\\${d.grantScript.replace(/\//g, '\\')} -Apply`)) : null),
+    el('h2', { class: 'pad' }, 'Alerts'),
+    el('div', { class: 'pad small' }, el('label', { class: 'check' }, supToggle, ` Show suppressed alerts (${d.summary.suppressed})`)),
+    grid('detections-alerts', alerts, [
+      { key: 'sev', label: 'Severity', values: a => a.severity, sort: a => SEV_ORDER[a.severity], cell: a => sevBadge(a.severity) },
+      { key: 'status', label: 'Status', values: a => (a.suppressed ? 'Suppressed' : a.status), sort: a => ALERT_ORDER[a.status], cell: a => (a.suppressed ? badge('Suppressed', '') : badge(a.status, ALERT_CLASS[a.status] || '')) },
+      { key: 'rule', label: 'Detection', values: a => a.rule },
+      { key: 'mitre', label: 'ATT&CK', values: a => a.mitre },
+      { key: 'entity', label: 'On', values: a => a.entity.name, cell: a => el('span', {}, a.entity.name, el('span', { class: 'small' }, ` (${a.entity.kind})`)) },
+      { key: 'actor', label: 'By', values: a => a.actor || '' },
+      { key: 'at', label: 'When', values: a => day(a.at), sort: a => a.at, cell: a => new Date(a.at).toLocaleString() }
+    ], showAlert, d.alerts.length ? 'No alerts match.' : 'No alerts. Every running rule came back clean.'),
+    el('h2', { class: 'pad' }, 'Rules'),
+    grid('detections-rules', d.rules, [
+      { key: 'id', label: 'Rule', values: r => `${r.id} ${r.title}`, cell: r => el('span', {}, el('strong', {}, r.id), ` ${r.title}`) },
+      { key: 'state', label: 'State', values: r => RUN_LABEL[r.run.state]?.[0] || r.run.state, cell: r => runBadge(r.run) },
+      { key: 'source', label: 'Source', values: r => SOURCE_LABEL[r.source] },
+      { key: 'sev', label: 'Severity', values: r => r.severity, sort: r => SEV_ORDER[r.severity], cell: r => sevBadge(r.severity) },
+      { key: 'mitre', label: 'ATT&CK', values: r => r.mitre.map(m => m.id) },
+      { key: 'alerts', label: 'Alerts, 30 days', values: r => r.alerts30, sort: r => r.alerts30, num: true },
+      { key: 'sup', label: 'Suppressions', values: r => r.suppressions, sort: r => r.suppressions, num: true }
+    ], showRule, 'No rules.'),
+    el('h2', { class: 'pad' }, 'MITRE ATT&CK coverage'),
+    el('div', { class: 'pad' }, el('p', { class: 'small' }, 'Each technique the rules look for, by tactic. Green: at least one rule for it ran on the last collection. Grey: its rules are not running yet.'),
+      el('div', { class: 'attack-grid' }, [...new Set(d.coverage.map(c => c.tactic))].map(tac => el('div', { class: 'attack-col' }, el('h3', {}, tac),
+        ...d.coverage.filter(c => c.tactic === tac).map(c => el('div', { class: `attack-cell ${c.running ? 'on' : 'off'}` }, mitreLink(c.id), el('div', {}, c.name), el('div', { class: 'small' }, `Rules ${c.rules.join(', ')}`))))))),
+    d.suppressions.length ? el('div', {}, el('h2', { class: 'pad' }, 'Suppressions'),
+      grid('detections-sup', d.suppressions, [
+        { key: 'rule', label: 'Rule', values: x => x.ruleId },
+        { key: 'entity', label: 'On', values: x => x.entity },
+        { key: 'reason', label: 'Reason', values: x => x.reason },
+        { key: 'by', label: 'By', values: x => x.by },
+        { key: 'until', label: 'Until', values: x => day(x.until), sort: x => x.until },
+        { key: 'act', label: 'Action', values: x => x.id, cell: x => el('button', { type: 'button', onclick: e => { e.stopPropagation(); const b = e.currentTarget; withBusy(b, 'Removing…', async () => { await postJson(`/api/detections/suppressions/${encodeURIComponent(x.id)}/remove`); await loadDetections(); render(); }); } }, 'Remove') }
+      ], null, 'No suppressions.')) : null);
+}
+function showRule(r) {
+  detail(`${r.id} ${r.title}`, [['State', el('div', {}, runBadge(r.run), r.run.message ? el('div', { class: 'small' }, r.run.message) : null)], ['Source', SOURCE_LABEL[r.source]],
+    ['Severity', sevBadge(r.severity)], ['MITRE ATT&CK', el('div', {}, r.mitre.map(m => el('div', {}, mitreLink(m.id), ` ${m.name} (${m.tactic})`)))],
+    ['What it means', r.what], ['False positives', r.falsePositives], ['What to do', el('ol', {}, r.response.map(x => el('li', {}, x)))],
+    ['Last run', r.run.ranAt ? `${new Date(r.run.ranAt).toLocaleString()}${r.run.rows !== null && r.run.rows !== undefined ? `: ${r.run.rows} rows, ${r.run.hits} hits` : ''}` : null],
+    ['Permission', r.permission ? `${r.permission} (Microsoft Graph, application, read-only)` : 'none: uses c360\'s own inventory']],
+  [r.kql ? cmdBox('KQL (paste into Defender > Hunting > Advanced hunting to run it yourself)', r.kql) : null]);
+}
+function showAlert(a) {
+  const rule = state.detections.rules.find(r => r.id === a.ruleId);
+  const status = el('select', { 'aria-label': 'Status' }, ...['New', 'Investigating', 'False positive', 'Resolved'].map(x => el('option', { value: x }, x)));
+  status.value = a.status;
+  const note = el('textarea', { 'aria-label': 'Note', rows: '3', cols: '40', maxlength: '1000', placeholder: 'What you checked and what you found. Needed for False positive and Resolved.' });
+  note.value = a.note || '';
+  const save = el('button', { type: 'button', onclick: () => withBusy(save, 'Saving…', async () => {
+    const next = await postJson(`/api/detections/alerts/${encodeURIComponent(a.id)}`, { status: status.value, note: note.value });
+    await loadDetections(); render(); showAlert(state.detections.alerts.find(x => x.id === next.id) || { ...a, ...next });
+  }) }, 'Save');
+  const reason = el('input', { type: 'text', 'aria-label': 'Why this is expected', size: '40', maxlength: '500', placeholder: 'Why this is expected, and who said so' });
+  const days = el('input', { type: 'number', 'aria-label': 'Days', min: '1', max: '365', value: '90', size: '4' });
+  const suppress = el('button', { type: 'button', onclick: () => withBusy(suppress, 'Suppressing…', async () => {
+    await postJson('/api/detections/suppressions', { alertId: a.id, reason: reason.value, days: Number(days.value) });
+    await loadDetections(); render(); showAlert(state.detections.alerts.find(x => x.id === a.id) || a);
+  }) }, 'Suppress similar');
+  detail(a.rule, [['Severity', sevBadge(a.severity)], ['Status', a.suppressed ? badge('Suppressed', '') : badge(a.status, ALERT_CLASS[a.status] || '')], ['When', new Date(a.at).toLocaleString()],
+    ['On', `${a.entity.name} (${a.entity.kind})`], ['By', a.actor], ['What happened', a.summary],
+    ['MITRE ATT&CK', el('div', {}, (rule?.mitre || []).map(m => el('div', {}, mitreLink(m.id), ` ${m.name} (${m.tactic})`)))],
+    ['Why it matters', rule?.what], ['False positives', rule?.falsePositives], ['What to do', rule ? el('ol', {}, rule.response.map(x => el('li', {}, x))) : null],
+    ['Evidence', el('dl', { class: 'evidence' }, Object.entries(a.evidence || {}).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))],
+    ['Note', a.note], ['First seen by c360', a.firstSeen ? new Date(a.firstSeen).toLocaleString() : null],
+    ['History', a.history?.length ? el('div', {}, a.history.map(h => el('div', { class: 'small' }, `${new Date(h.at).toLocaleString()} ${h.by}: ${h.status}${h.note ? ` (${h.note})` : ''}`))) : null]],
+  [el('div', { class: 'renew' }, el('h3', {}, 'Triage'), el('div', { class: 'row' }, el('label', {}, 'Status ', status)), el('div', { class: 'row' }, note), el('div', {}, save)),
+    a.suppressed ? el('p', { class: 'small' }, 'Suppressed: alerts from this rule on this item are hidden until the suppression ends or is removed (Suppressions, below the rules).')
+      : el('div', { class: 'renew' }, el('h3', {}, 'Suppress similar (tuning)'),
+        el('p', { class: 'small' }, `Hide future alerts from rule ${a.ruleId} on ${a.entity.name}. The reason and your name are kept, and it ends on its own.`),
+        el('div', { class: 'row' }, reason, el('label', {}, 'Days ', days), suppress))]);
+}
+
+// ---- AD CS targets: point the audit at a CA ----
+function adcsTargetsTiles() {
+  const t = state.targets?.targets || [];
+  $('tiles').replaceChildren(tile(t.length, 'AD CS targets'), tile(t.filter(x => x.enabled).length, 'Audited daily'), tile(t.filter(x => x.last?.ok).length, 'Last run OK', 'ok'),
+    tile(t.filter(x => x.last && !x.last.ok).length, 'Last run failed', t.some(x => x.last && !x.last.ok) ? 'bad' : ''), tile(t.filter(x => x.runPending).length, 'Waiting for the next run'));
+}
+function targetAction(t, verb, btn) {
+  const words = { run: 'Asking for a run…', pause: 'Pausing…', resume: 'Resuming…', remove: 'Removing…' };
+  return withBusy(btn, words[verb], async () => {
+    if (verb === 'run') await postJson(`/api/adcs/targets/${encodeURIComponent(t.id)}/run`);
+    else if (verb === 'remove') await postJson(`/api/adcs/targets/${encodeURIComponent(t.id)}/remove`);
+    else await postJson(`/api/adcs/targets/${encodeURIComponent(t.id)}`, { enabled: verb === 'resume' });
+    await loadAdcsExtras(); render();
+  });
+}
+function renderAdcsTargets() {
+  const data = state.targets;
+  if (!data) return el('div', { class: 'empty' }, 'The AD CS targets did not load. Press Refresh.');
+  const targets = data.targets.filter(t => matches([t.id, t.name, t.vm, t.secret, t.owner, t.last?.forest].join(' ')));
+  const vault = data.vault || 'c360';
+  const f = { name: el('input', { type: 'text', 'aria-label': 'Name', placeholder: 'e.g. Fabrikam Issuing CA', size: '22' }), vm: el('input', { type: 'text', 'aria-label': 'VM name', placeholder: 'Hyper-V VM name', size: '16' }),
+    secret: el('input', { type: 'text', 'aria-label': 'Vault secret', placeholder: 'vault secret name', size: '18' }), user: el('input', { type: 'text', 'aria-label': 'User (optional)', placeholder: 'only if the secret is a password', size: '20' }),
+    owner: el('input', { type: 'text', 'aria-label': 'Owner', value: 'PKI team', size: '14' }) };
+  const out = el('div', {});
+  const add = el('button', { type: 'button', onclick: () => withBusy(add, 'Adding target…', async () => {
+    const t = await postJson('/api/adcs/targets', { name: f.name.value, vm: f.vm.value, secret: f.secret.value, user: f.user.value, owner: f.owner.value });
+    await loadAdcsExtras(); render();
+    $('view').append(el('div', { class: 'pad' }, el('p', {}, `Added ${t.name} (${t.id}). Its first audit runs within 15 minutes. If the login is not in the vault yet, store it once on ${state.hostName}, in PowerShell 7:`), cmdBox(state.hostName, `Set-Secret -Vault ${vault} -Name '${t.secret}' -Secret (Get-Credential)`)));
+  }) }, 'Add target');
+  const runAll = el('button', { type: 'button', onclick: () => withBusy(runAll, 'Asking for a run…', async () => { await postJson('/api/adcs/targets/all/run'); await loadAdcsExtras(); render(); }) }, 'Run all now');
+  return el('div', {},
+    el('div', { class: 'pad' },
+      el('p', {}, `Each target is a CA the AD CS audit reads: its templates and rights, the certificates it issued, and its hierarchy and health. ${state.hostName.charAt(0).toUpperCase() + state.hostName.slice(1)} audits every enabled target once a day after 04:23, and within 15 minutes of Add or Run now (scheduled task "c360 AD CS audit").`),
+      el('p', { class: 'small' }, `A target is a CA that runs as a Hyper-V VM on ${state.hostName} (reached by PowerShell Direct, never over the network) with its login in the vault "${vault}" on ${state.hostName}. The login must be a full login (PSCredential); c360 never sees or stores the password.`),
+      el('div', {}, runAll)),
+    grid('adcs-targets', targets, [
+      { key: 'name', label: 'Target', values: t => t.name, cell: t => el('span', {}, el('strong', {}, t.name), el('span', { class: 'small' }, ` (${t.id})`)) },
+      { key: 'vm', label: 'VM', values: t => (t.connect === 'local' ? `${state.hostName} itself` : t.vm) },
+      { key: 'secret', label: 'Vault secret', values: t => t.secret || '' },
+      { key: 'owner', label: 'Owner', values: t => t.owner },
+      { key: 'forest', label: 'Forest', values: t => t.last?.forest || '' },
+      { key: 'last', label: 'Last run', values: t => (t.last?.at ? day(t.last.at) : 'never'), sort: t => t.last?.at || '',
+        cell: t => el('span', { class: 'small' }, t.last?.at ? `${new Date(t.last.at).toLocaleString()}: ` : 'never', t.last ? badge(t.last.ok ? 'OK' : 'Failed', t.last.ok ? 'g-ok' : 'g-bad') : null, t.last && t.last.message !== 'ok' ? ` ${t.last.message}` : '') },
+      { key: 'state', label: 'State', values: t => (!t.enabled ? 'paused' : t.runPending ? 'run requested' : 'daily'), cell: t => badge(!t.enabled ? 'Paused' : t.runPending ? 'Run requested' : 'Daily', t.enabled ? (t.runPending ? 'g-info' : 'g-ok') : '') },
+      { key: 'act', label: 'Action', values: t => t.id, cell: t => el('div', {},
+          el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, 'run', e.currentTarget); } }, 'Run now'), ' ',
+          el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, t.enabled ? 'pause' : 'resume', e.currentTarget); } }, t.enabled ? 'Pause' : 'Resume'), ' ',
+          el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, 'remove', e.currentTarget); } }, 'Remove')) }
+    ], t => detail(t.name, [['Id', t.id], ['Connect', t.connect === 'local' ? `runs on ${state.hostName}` : `Hyper-V VM ${t.vm} on ${state.hostName} (PowerShell Direct)`], ['Vault secret', t.secret ? `${t.secret} in vault ${vault}` : null],
+      ['User', t.user], ['Owner of its findings', t.owner], ['Added', `${new Date(t.addedAt).toLocaleString()} by ${t.addedBy}`], ['Last run', t.last?.at ? `${new Date(t.last.at).toLocaleString()} on ${t.last.ranOn || state.hostName}` : 'never'],
+      ['Result', t.last?.message], ['Forest', t.last?.forest]], [cmdBox(state.hostName, `Set-Secret -Vault ${vault} -Name '${t.secret || '<secret>'}' -Secret (Get-Credential)`)]),
+    data.listExists ? 'No targets. Add one below.' : `No targets yet. The first scheduled run on ${state.hostName} makes the list from .env (C360_CA_VM and C360_ADCS_TARGETS), or add one below.`),
+    el('div', { class: 'pad renew' }, el('h3', {}, 'Add an AD CS target'),
+      el('div', { class: 'row' }, f.name, f.vm, f.secret, f.user, f.owner, add),
+      el('p', { class: 'small' }, `Then store its login once on ${state.hostName} (you type the password into Windows, never into c360 or a chat): Set-Secret -Vault ${vault} -Name <secret> -Secret (Get-Credential)`), out));
 }
 
 const RENEWAL_ORDER = ['Waiting for issuance', 'Issued', 'Waiting for CSR', 'Installed', 'Cancelled'];
@@ -672,7 +1037,8 @@ const COLLECTOR_READS = {
   entra: 'Microsoft Entra apps: client secrets, app certificates and SAML signing certificates with expiry (read-only Graph, shared f360-collector)',
   keyvault: 'Azure Key Vault: names and dates of secrets, keys and certificates (list only; values are never read)',
   secrets: 'Secret names on this computer: every SecretManagement vault (Get-SecretInfo only) and secret files (path and dates only, never opened)',
-  renewal: 'Certificates installed on this computer by a c360 renewal (reported by Request-C360Renewal.ps1), with their TPM keys'
+  renewal: 'Certificates installed on this computer by a c360 renewal (reported by Request-C360Renewal.ps1), with their TPM keys',
+  detections: 'Detections: hunting rules for certificate, private key and app credential abuse in Microsoft Defender advanced hunting and the Entra audit log (read-only Graph)'
 };
 // Parent groups and display names (collector ids stay as the envelopes name them).
 const COLLECTOR_GROUPS = [
@@ -686,7 +1052,8 @@ const COLLECTOR_GROUPS = [
   ['Discovery', { endpoint: 'Endpoints', tlsscan: 'TLS sweep' }],
   ['Local', { windows: 'Windows', secrets: 'Secrets (vaults, files)' }],
   ['Tickets', { servicenow: 'ServiceNow' }],
-  ['Renewals', { renewal: 'c360 renewal' }]
+  ['Renewals', { renewal: 'c360 renewal' }],
+  ['Security operations', { detections: 'Detections (Defender, Entra audit)' }]
 ];
 const groupOf = id => COLLECTOR_GROUPS.findIndex(([, m]) => id in m);
 const groupRank = id => (groupOf(id) < 0 ? 99 : groupOf(id));
@@ -723,10 +1090,25 @@ function collectorGuide() {
       el('ol', { class: 'guide-index' }, G.COLLECTOR_GUIDE.map(t => el('li', {}, linkButton(t.title, () => document.getElementById(`add-${t.id}`)?.scrollIntoView({ behavior: 'smooth' }))))),
       ...G.COLLECTOR_GUIDE.map(t => el('section', { id: `add-${t.id}`, class: 'guide-topic' }, el('h3', {}, t.title), el('ul', {}, t.points.map(x => el('li', {}, x)))))));
 }
+// "Run collectors now": one collection in the container now (the same run as the hourly schedule). The host's own
+// Windows collector task is not part of it; it keeps its hourly schedule.
+function collectNow() {
+  const c = state.collect;
+  if (!c || c.enabled === false) return el('p', { class: 'small' }, 'Collection in the container is off here (C360_COLLECT_MINUTES is 0), so there is nothing to run now.');
+  const btn = el('button', { type: 'button', onclick: () => withBusy(btn, 'Collecting… (the TLS sweep can take a few minutes)', async () => {
+    const r = await postJson('/api/collect');
+    if (r.skipped) throw new Error('a collection is already running; press Refresh in a few minutes');
+    await load();
+  }) }, 'Run collectors now');
+  const last = c.last;
+  return el('div', { class: 'row' }, btn, el('span', { class: 'small' },
+    c.running ? ' A collection is running now.' : last ? ` Last run ${new Date(last.finished).toLocaleString()} (${last.reason === 'manual' ? 'by hand' : 'scheduled'}${last.exitCode === 0 ? '' : `, exit code ${last.exitCode}`}).` : ' No collection has finished since c360 started.',
+    c.next ? ` Next scheduled run ${new Date(c.next).toLocaleString()}.` : ''));
+}
 function renderCollectors() {
   const inv = state.inv;
   return el('div', {},
-    el('div', { class: 'pad guide-jump' }, collectorsHere()),
+    el('div', { class: 'pad guide-jump' }, collectorsHere(), collectNow()),
     grid('collectors', [...inv.collectors].sort((a, b) => groupRank(a.collector) - groupRank(b.collector) || collectorName(a.collector).localeCompare(collectorName(b.collector))), [
       { key: 'health', label: 'Health', values: c => collectorHealth(c), cell: c => badge(collectorHealth(c), HEALTH_CLASS[collectorHealth(c)]) },
       { key: 'group', label: 'Group', values: c => collectorGroup(c.collector), sort: c => groupRank(c.collector), cell: c => el('strong', {}, collectorGroup(c.collector)) },
@@ -812,20 +1194,21 @@ function showKey(k) {
   ]);
 }
 
-const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'adcs', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
+const ADCS_TABS = ['adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'detections'];
+const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'detections', 'adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
 function render() {
   if (!state.inv) return;
   document.querySelectorAll('.side [data-tab]').forEach(b => { if (b.dataset.tab === state.tab) { b.setAttribute('aria-current', 'page'); $('page-title').textContent = b.textContent; } else b.removeAttribute('aria-current'); });
   const t = state.tab, certTab = t === 'issued' || t === 'allocations' || t === 'expiry' || t === 'posture', inventoryTab = INVENTORY_TABS.includes(t);
   $('tiles').hidden = $('filters').hidden = !inventoryTab;
-  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (inventoryTab) tiles();
+  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (t === 'adcsissued') adcsIssuedTiles(); else if (t === 'adcshealth') adcsHealthTiles(); else if (t === 'adcsfindings') adcsFindingsTiles(); else if (t === 'adcstargets') adcsTargetsTiles(); else if (t === 'detections') detectionTiles(); else if (inventoryTab) tiles();
   $('showDone').closest('.check').hidden = t !== 'expiry';
   $('sharedOnly').closest('.check').hidden = t !== 'allocations';
   $('status').disabled = $('hideCa').disabled = $('hidePlatform').disabled = $('source').disabled = !certTab;
   $('hsmStore').hidden = t !== 'hsm';
-  for (const id of ['source', 'status']) $(id).hidden = t === 'secrets' || t === 'adcs';
-  for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets' || t === 'adcs';
-  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
+  for (const id of ['source', 'status']) $(id).hidden = t === 'secrets' || ADCS_TABS.includes(t);
+  for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets' || ADCS_TABS.includes(t);
+  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, adcsissued: renderAdcsIssued, adcshealth: renderAdcsHealth, adcsfindings: renderAdcsFindings, adcstargets: renderAdcsTargets, detections: renderDetections, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
   if ($('guide').dataset.tab !== t || state.guideStale) { $('guide').replaceChildren(pageGuide(t) || ''); $('guide').dataset.tab = t; state.guideStale = false; }
   $('view').replaceChildren(pages[t]());
 }

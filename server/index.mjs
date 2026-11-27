@@ -20,6 +20,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRenewalStore, submitCommands, caChain, defenderCommands } from './renewals.mjs';
 import { createAgentStore } from './agents.mjs';
 import { adcsEvidence, adcsEvidenceCsv } from './adcs.mjs';
+import { createAdcsTargets } from './adcs-targets.mjs';
+import { createAdcsTracker, evidenceFiles, auditReportHtml, zip } from './adcs-tracker.mjs';
+import { createDetectionStore, cleanDetections, inventoryHits, detectionsView } from './detections.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
@@ -69,6 +72,9 @@ export function createTlsReloader({ cert, key, read = f => readFileSync(f), stat
 // CSR folder (data/csr on the host, which only the Docker host can read); never sent anywhere else or logged.
 export const READ_ONLY_MESSAGE = 'This is the read-only public demo with fictional data, so this button does nothing here. Run c360 yourself to try it: see the README.';
 
+// Default owner of each forest's findings: the owner named on its AD CS target.
+export const adcsOwners = audit => Object.fromEntries((audit?.forests || []).filter(f => f.target?.owner).map(f => [f.name, f.target.owner]));
+
 const hostKeys = new Map();
 export function hostToolsKey(dir) {
   if (hostKeys.has(dir)) return hostKeys.get(dir);
@@ -87,6 +93,8 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
   hostQueue = createHostQueue(testsDir), tests = testConfig, options = inventoryOptions, proofsDir = testsDir,
   renewals = createRenewalStore(csrDir, { inboxDir, now }), agents = createAgentStore(csrDir, { now }), renewalConfig = () => siteConfig().renewal || {}, discoveryConfig = () => discoverySettings(siteConfig()),
   auth = createAuth({ config: authConfig(), fetchImpl, port, hostKey: () => hostToolsKey(csrDir) }),
+  adcsDir = proofsDir, adcsTargets = createAdcsTargets(adcsDir, { now }), adcsTracker = createAdcsTracker(adcsDir, { now }),
+  detectionStore = createDetectionStore(proofsDir, { now }),
   readOnly = process.env.C360_READONLY === '1' } = {}) {
   const app = express();
   app.locals.auth = auth;
@@ -109,7 +117,14 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
     const key = await inboxSignature(inboxDir);
     if (cache.key === key && Date.now() - cache.at < 3600_000) return cache.value;
     const { envelopes, rejected } = await loadInbox(inboxDir);
-    cache = { key, at: Date.now(), value: { inv: buildInventory(envelopes, now(), options()), rejected } };
+    const inv = buildInventory(envelopes, now(), options());
+    // Detections: the latest detections collector run plus the rules on c360's own inventory; new hits become alerts.
+    const detections = cleanDetections(envelopes);
+    const e1Running = detections?.runs.some(r => r.ruleId === 'E1' && r.state === 'ok') || false;
+    cache = { key, at: Date.now(), value: { inv, rejected, detections } };
+    // A new AD CS audit updates the findings tracker (new items, items fixed = gone from a newer audit, today's trend point).
+    if (inv.adcs) adcsTracker.sync(inv.adcs, adcsOwners(inv.adcs));
+    detectionStore.sync([...(detections?.hits || []), ...inventoryHits(inv, now(), { e1Running })]);
     return cache.value;
   }
   app.disable('x-powered-by');
@@ -161,6 +176,71 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
       res.type('text/csv').attachment(`adcs-evidence-${now().toISOString().slice(0, 10)}.csv`).send(adcsEvidenceCsv(inv.adcs, now()));
     } catch (err) { next(err); }
   });
+  // ---- AD CS targets (which CAs the audit reads), findings tracker and SOC 2 audit report ----
+  const who = req => req.c360User?.name || req.c360User?.upn || 'c360 user';
+  const dashboardOnly = (req, res) => { if (req.get('x-c360-request') === '1') return false; res.status(403).json({ error: 'missing X-C360-Request' }); return true; };
+  app.get('/api/adcs/targets', (req, res) => res.json({ ...adcsTargets.list(), vault: process.env.C360_SECRET_VAULT || 'c360' }));
+  app.post('/api/adcs/targets', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.status(201).json(adcsTargets.add(req.body || {}, who(req))); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/adcs/targets/:id/run', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(adcsTargets.requestRun(req.params.id)); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/adcs/targets/:id/remove', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(adcsTargets.remove(req.params.id)); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/adcs/targets/:id', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(adcsTargets.update(req.params.id, req.body || {})); } catch (err) { fail(res, err, next); }
+  });
+  const trackerNow = async () => { const { inv } = await inventory(); return { inv, tracker: adcsTracker.view() }; };
+  app.get('/api/adcs/tracker', async (req, res, next) => {
+    try { const { tracker } = await trackerNow(); res.json(tracker); } catch (err) { next(err); }
+  });
+  app.post('/api/adcs/tracker/:id', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(adcsTracker.update(req.params.id, req.body || {}, who(req))); } catch (err) { fail(res, err, next); }
+  });
+  app.get('/api/adcs/report.html', async (req, res, next) => {
+    try {
+      const { inv, tracker } = await trackerNow();
+      if (!inv.adcs) return res.status(404).json({ error: 'no AD CS audit yet: add a target on the AD CS targets page' });
+      const { evidenceSha256, files } = evidenceFiles(inv.adcs, tracker, { now: now() });
+      // The report carries its own inline styles and no script; it is opened as a page or saved/printed as the audit record.
+      res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'");
+      res.type('html').send(auditReportHtml(inv.adcs, tracker, { now: now(), evidenceSha256, files: files.filter(f => f.name !== 'report.html' && f.name !== 'SHA256SUMS.txt').map(f => ({ name: f.name, sha256: f.sha256 })) }));
+    } catch (err) { next(err); }
+  });
+  app.get('/api/adcs/evidence-pack.zip', async (req, res, next) => {
+    try {
+      const { inv, tracker } = await trackerNow();
+      if (!inv.adcs) return res.status(404).json({ error: 'no AD CS audit yet: add a target on the AD CS targets page' });
+      const { files } = evidenceFiles(inv.adcs, tracker, { now: now() });
+      res.type('application/zip').attachment(`adcs-audit-pack-${now().toISOString().slice(0, 10)}.zip`).send(zip(files, now()));
+    } catch (err) { next(err); }
+  });
+
+  // ---- Detections (server/detections.mjs): alerts from hunting rules, triage and suppressions. Read-only towards
+  // Defender and Entra; the only thing a person changes here is c360's own triage state.
+  app.get('/api/detections', async (req, res, next) => {
+    try { const { detections } = await inventory(); res.json(detectionsView({ collected: detections, store: detectionStore, now: now() })); } catch (err) { next(err); }
+  });
+  app.post('/api/detections/alerts/:id', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(detectionStore.update(req.params.id, req.body || {}, who(req))); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/detections/suppressions', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.status(201).json(detectionStore.suppress(req.body || {}, who(req))); } catch (err) { fail(res, err, next); }
+  });
+  app.post('/api/detections/suppressions/:id/remove', (req, res, next) => {
+    if (dashboardOnly(req, res)) return;
+    try { res.json(detectionStore.removeSuppression(req.params.id)); } catch (err) { fail(res, err, next); }
+  });
+
   // ---- Closed-loop renewal (CSR relay; see server/renewals.mjs). c360 never makes keys and never contacts a CA. ----
   // renewal.hostRepo: the c360 folder on the Docker host, as the person types it there (default: the current folder).
   const withCommands = r => ({ ...r, submit: submitCommands(r, renewalConfig(), renewalConfig().hostRepo), defender: defenderCommands(r, renewalConfig().hostRepo) });

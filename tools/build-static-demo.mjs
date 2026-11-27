@@ -26,6 +26,10 @@ export async function buildStaticDemo(outDir) {
   const { createAgentStore } = await import('../server/agents.mjs');
   const { createHostQueue } = await import('../server/hostqueue.mjs');
   const csr = path.join(work, 'csr'), tests = path.join(work, 'tests');
+  // A fictional AD CS target, so the AD CS targets page shows how a CA is listed.
+  mkdirSync(tests, { recursive: true });
+  writeFileSync(path.join(tests, 'adcs-targets.json'), JSON.stringify({ targets: [{ id: 'ca01', name: 'Contoso Issuing CA 01', connect: 'hyperv', vm: 'CA01', secret: 'contoso-ca-admin', owner: 'Contoso PKI team', enabled: true, addedAt: new Date().toISOString(), addedBy: 'demo' }] }));
+  writeFileSync(path.join(tests, 'adcs-targets.state.json'), JSON.stringify({ ca01: { lastRunAt: new Date().toISOString(), ok: true, forest: 'contoso.example', message: 'ok', ranOn: 'HOST01' } }));
   const app = createApp({ inboxDir: inbox, readOnly: true, proofsDir: tests, hostQueue: createHostQueue(tests),
     renewals: createRenewalStore(csr, { inboxDir: inbox }), agents: createAgentStore(csr),
     fetchImpl: async () => { throw new Error('no network in the static demo build'); } });
@@ -38,7 +42,7 @@ export async function buildStaticDemo(outDir) {
   };
   const files = new Map();
   try {
-    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts', '/api/adcs/evidence.json', '/api/adcs/evidence.csv']) files.set(p, await get(p));
+    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts', '/api/adcs/evidence.json', '/api/adcs/evidence.csv', '/api/adcs/tracker', '/api/adcs/targets', '/api/adcs/report.html', '/api/adcs/evidence-pack.zip', '/api/detections']) files.set(p, await get(p));
     const inv = JSON.parse(files.get('/api/inventory'));
     for (const c of inv.certificates.filter(x => x.hasDer)) {
       const p = `/api/certificates/${encodeURIComponent(c.id)}/pem`;

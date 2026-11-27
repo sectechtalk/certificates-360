@@ -134,6 +134,73 @@ test('the collector script only reads: no AD writes, no registry or IIS changes,
   for (const bad of [/CommitChanges/, /\.Put\(/, /Set-ItemProperty/, /New-ItemProperty/, /Remove-Item/, /-setreg/i, /appcmd[^\n]*\b(set|add|delete)\b/i,
     /Set-ADObject/, /Enter-PSSession/, /-ComputerName/, /Enable-PSRemoting/, /Restart-Service/, /Stop-Service/, /Start-VM/, /Get-Secret[^\n]*\|\s*Write/])
     assert.doesNotMatch(code, bad, `collector must not ${bad}`);
-  assert.match(code, /Invoke-Command -VMName \$VMName -Credential \$cred/);
-  assert.match(code, /Get-Secret -Vault \$Vault -Name \$AdminSecret/);
+  assert.match(code, /Invoke-Command -VMName \$T\.vm -Credential \$cred -ScriptBlock \$audit/);
+  assert.match(code, /Get-Secret -Vault \$Vault -Name \$T\.secret/);
+  // the CA database is opened through the read-only view interface only
+  assert.match(code, /CertificateAuthority\.View/);
+  assert.doesNotMatch(code, /CertificateAuthority\.Admin|ResubmitRequest|RevokeCertificate|DenyRequest|ImportCertificate|SetCertificateExtension/);
+});
+
+test('several forests: newest run per forest, every forest shown, same template name kept apart, evidence carries the forest', () => {
+  const env = (at, forest, host, templates) => ({ schema: 'c360.envelope/1', collector: 'adcsaudit', host, ...(forest === 'contoso.example' ? {} : { scope: 'CA02' }), collectedAt: at, certificates: [], keys: [],
+    adcs: { forest: { name: forest, domains: [forest] }, collectedFrom: `CA-${forest}`, templates, cas: [goodCa({ name: `${forest} CA`, published: templates.map(t => t.name) })] } });
+  const inv = buildInventory([
+    env('2026-11-24T00:00:00Z', 'contoso.example', 'HOST01', []),
+    env('2026-11-25T00:00:00Z', 'contoso.example', 'HOST01', [tpl('User', { nameFlag: 1, aces: [DA, DU] })]),
+    env('2026-11-25T01:00:00Z', 'fabrikam.example', 'HOST01', [tpl('User', { nameFlag: 1, aces: [DA, DU] }), tpl('Web', { ekus: [SERVER] })])
+  ]);
+  const a = inv.adcs;
+  assert.equal(a.forests.length, 2);
+  assert.deepEqual(a.forests.map(f => f.name), ['contoso.example', 'fabrikam.example']);
+  assert.equal(inv.summary.adcs.forests, 2);
+  assert.equal(inv.summary.adcs.critical, 2);
+  assert.equal(inv.summary.adcs.cas, 2);
+  assert.equal(inv.summary.adcs.templates, 3);
+  const esc1 = a.findings.filter(f => f.esc === 'ESC1');
+  assert.deepEqual(esc1.map(f => f.forest).sort(), ['contoso.example', 'fabrikam.example']);
+  assert.equal(new Set(a.findings.map(f => f.id)).size, a.findings.length, 'finding ids stay unique across forests');
+  assert.equal(new Set(a.controls.map(c => c.id)).size, a.controls.length, 'control ids stay unique across forests');
+  assert.ok(a.templates.every(t => t.forest));
+  const e = adcsEvidence(a, new Date('2026-11-25T02:00:00Z'));
+  assert.equal(e.evidence.forests.length, 2);
+  assert.ok(e.evidence.findings.every(f => f.forest));
+  const csv = adcsEvidenceCsv(a, new Date('2026-11-25T02:00:00Z'));
+  assert.match(csv.split('\r\n')[1], /^record,severity_or_status,check,forest,object,/);
+  assert.match(csv, /finding,critical,ESC1,fabrikam\.example,User,/);
+});
+
+test('one forest: the page data keeps its single-forest shape (forest tagged, ids unchanged)', () => {
+  const a = run([tpl('VPN', { nameFlag: 1, aces: [DA, DU] })]);
+  assert.equal(a.findings[0].id, 'esc1|template|vpn');
+  const inv = buildInventory([{ schema: 'c360.envelope/1', collector: 'adcsaudit', host: 'H', collectedAt: '2026-11-25T00:00:00Z', certificates: [], keys: [],
+    adcs: { forest: { name: 'contoso.example' }, templates: [tpl('VPN', { nameFlag: 1, aces: [DA, DU] })], cas: [goodCa({ published: ['VPN'] })] } }]);
+  assert.equal(inv.adcs.forests.length, 1);
+  assert.equal(inv.adcs.findings[0].id, 'esc1|template|vpn');
+  assert.equal(inv.adcs.findings[0].forest, 'contoso.example');
+  assert.equal(inv.summary.adcs.forest, 'contoso.example');
+});
+
+test('the collector audits extra forests from C360_ADCS_TARGETS, one inbox file per CA VM, PSCredential secrets accepted', () => {
+  const ps = readFileSync(new URL('../tools/Invoke-C360AdcsAudit.ps1', import.meta.url), 'utf8');
+  assert.match(ps, /C360_ADCS_TARGETS/);
+  assert.match(ps, /\$secret -is \[pscredential\]/);
+  assert.match(ps, /Write-C360Envelope -Envelope \$envelope -Inbox \$Inbox -Suffix \$T\.id/);
+  const mod = readFileSync(new URL('../collectors/C360.Collector.psm1', import.meta.url), 'utf8');
+  assert.match(mod, /'\{0\}-\{1\}-\{2\}\.json' -f \$Envelope\.collector, \$Envelope\.host, \$safe/);
+});
+
+test('stock Enroll ACE (WriteProperty scoped to Certificate-Enrollment) is not ESC4; a real attribute write still is', () => {
+  const stock = ace('CONTOSO\\Domain Users', sid(513), 'WriteProperty:Certificate-Enrollment', 'Enroll');
+  const a = run([tpl('User', { ekus: [CLIENT], aces: [DA, stock] }), tpl('Machine', { aces: [DA, ace('CONTOSO\\Domain Computers', sid(515), 'WriteProperty:Certificate-AutoEnrollment', 'AutoEnroll', 'Enroll')] })]);
+  assert.deepEqual(a.findings.filter(f => f.esc === 'ESC4'), []);
+  assert.deepEqual(a.templates.find(t => t.name === 'User').write, []);
+  const b = run([tpl('User', { aces: [DA, ace('CONTOSO\\Domain Users', sid(513), 'WriteProperty:msPKI-Certificate-Name-Flag', 'Enroll')] })]);
+  assert.deepEqual(escs(b).filter(e => e.startsWith('ESC4')), ['ESC4:User:critical']);
+});
+
+test('the CA computer account on its own enrollment object is not ESC5; another computer account is', () => {
+  const own = ace('CONTOSO\\CA01$', sid(1105), 'GenericWrite', 'WriteDacl', 'WriteOwner');
+  const other = ace('CONTOSO\\WEB01$', sid(1106), 'GenericWrite');
+  assert.deepEqual(run([], [goodCa({ aces: [DA, own] })]).findings.filter(f => f.esc === 'ESC5'), []);
+  assert.equal(run([], [goodCa({ aces: [DA, own, other] })]).findings.filter(f => f.esc === 'ESC5')[0].principals, 'CONTOSO\\WEB01$');
 });

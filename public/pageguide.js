@@ -144,6 +144,83 @@
       why: 'A misconfigured template or CA is one of the fastest ways from any domain account to domain admin, and the certificate keeps working after the password is reset. This page finds those paths without changing anything, says how to close each one, and keeps a dated, hashed record that shows auditors the PKI is checked and fixed.'
     },
 
+    adcsissued: {
+      what: 'Every certificate your AD CS CAs issued that is still valid or expired in the last 30 days, read straight from each CA database (a read-only view, no private keys), and checked for signs of abuse: issued from a template with an attack path, a logon certificate that names someone other than the person who asked for it, a SAN added through request attributes, a request made on behalf of someone else, a logon certificate for a privileged account, a user enrolling for a computer template, and logon certificates without the SID extension.',
+      use: [
+        'Start with Critical and High findings at the top. A certificate that names someone other than its requester is treated as a possible attack until the requester explains it.',
+        'Open a finding to see the requests behind it and the response: confirm with the requester, revoke with approval if nobody can explain it, then close the template path on the AD CS hardening page.',
+        'The table below lists the flagged certificates; press "Show all" to search every reviewed certificate, for example by requester or template.',
+        'Revoking happens on the CA (certsrv.msc), through your change process. c360 only reads.'
+      ],
+      examples: [
+        'Critical, request 4711 from template "Contoso VPN User": requested by CONTOSO\\jdoe, the SAN says administrator@contoso.example and the certificate can log on. Ask jdoe why; if nobody approved it, revoke it (reason Key Compromise), check domain controller logons with that certificate, and fix the template.',
+        'Medium, 12 certificates requested by CONTOSO\\agent01 on behalf of other users: confirm agent01 is an approved enrollment agent and restrict enrollment agents on the CA to the templates they need.'
+      ],
+      why: 'Template checks say what could go wrong; this page shows whether it already did. A forged logon certificate keeps working after a password reset, so finding it quickly is what turns an AD CS weakness into a contained incident. The same list is the SOC 2 evidence that issued certificates are monitored.'
+    },
+
+    adcshealth: {
+      what: 'The CA hierarchy of each forest (offline roots, issuing CAs, who signed whom, where each CA certificate is published) and health checks on the CA the audit runs on: CA certificate and CRL expiry, whether every CRL, AIA and OCSP address answers and the CRLs behind them are current, where the CA private key is kept, which algorithms it uses, who holds the CA roles, role separation, and whether CA auditing is on.',
+      use: [
+        'Read the tree top-down: an offline root should sit at the top with the issuing CA below it. A root that is online, or an issuing CA with no parent, needs a look.',
+        'Work the Fail rows first. An expired CRL or an address that does not answer breaks every client that checks revocation.',
+        'The offline root CRL has its own warning in its last fifth of life: put the date in the calendar, then power the root on, publish its CRL, copy it out and power it off again.',
+        'Check the role table: the people who manage the CA should not also approve certificates, and auditing should cover all seven event groups with the Windows audit policy on.'
+      ],
+      examples: [
+        'Fail, high: http://pki.contoso.example/pki/Contoso%20CA.crt does not answer (404). Copy the CA certificate to the web folder behind that address; clients that build the chain by AIA fail until it is back.',
+        'Warn, medium: CA private key in Microsoft Software Key Storage Provider. Anyone with admin rights on the CA can copy it; plan a hardware security module, and until then keep local admin on the CA to the PKI team.'
+      ],
+      why: 'A PKI fails quietly: a CRL expires on a weekend, a root certificate runs out, a web server stops serving AIA, and suddenly logons, VPN and TLS fail everywhere. Watching expiry, reachability, key protection, roles and auditing in one place is how you stay ahead of that, and it is what an auditor asks to see.'
+    },
+
+    adcsfindings: {
+      what: 'One tracker for every finding on the AD CS pages: hardening attack paths, failed relay controls, flagged issued certificates and failed CA health checks. Each finding has an owner, the exact fix, a status and dates. The chart shows open findings per day by severity. The audit report gathers scope, method, the SOC 2 criteria it covers, the tracker, the hierarchy and the checks into one page you can print; the evidence pack is the same in files, each with a SHA-256 hash.',
+      use: [
+        'Open a finding to read the fix, then set its owner and status (Open, In progress, Risk accepted) and add a note such as the change ticket.',
+        'Do not mark anything fixed by hand: when a newer audit no longer finds it, c360 closes it with that audit as the closed date. If it comes back, it reopens on its own.',
+        'Risk accepted needs a note that says who accepted it, why and until when.',
+        'Before an audit, open the report and download the evidence pack; SHA256SUMS lets the auditor check nothing was changed after export.'
+      ],
+      examples: [
+        'ESC1 on "Contoso VPN User", critical, owner PKI team, status In progress, note CHG0042. After the template change, the next daily audit no longer finds it: status Fixed, closed date that audit, and the open line on the chart drops.',
+        'Software CA key, medium, Risk accepted: "Accepted by the CISO until 2027-03-31: HSM budget next quarter".'
+      ],
+      why: 'Finding problems is half of an audit; the other half is showing each one had an owner, a fix and a verified close. The tracker gives you that trail without a separate spreadsheet, and the trend shows the PKI getting safer over time.'
+    },
+
+    detections: {
+      what: 'Alerts from hunting rules that look for certificate, private key and app credential abuse: private keys exported to files, certificate theft tools such as Mimikatz or Certipy, rogue root certificates, certutil used as a downloader, new secrets on Entra apps, federation changes, and public certificates for your domains that nobody accounts for. Each rule is mapped to MITRE ATT&CK. The rules run read-only against Microsoft Defender advanced hunting (KQL), the Entra audit log and c360\'s own inventory, and look back one day on every collection.',
+      use: [
+        'Start with the tiles: open alerts, high or critical first. Open an alert to read what happened, the evidence (device, account, command line, file, registry key), why it matters, likely false positives and what to do.',
+        'Set the status as you work: Investigating while you look, then Resolved (a real event you dealt with) or False positive. Both need a note saying what you checked, so the next person can follow your reasoning.',
+        'Tune a noisy rule with Suppress similar: it hides alerts from that rule on that one device, app or certificate for the days you choose, and keeps your reason and name. Remove a suppression when the reason no longer holds.',
+        'Check the Rules table: "Needs permission" means the collector app is missing a read-only Graph permission; the page shows the one command that grants it. Open a rule to copy its KQL into Defender and run it yourself.',
+        'The MITRE ATT&CK coverage shows which techniques are watched right now and which are not.'
+      ],
+      examples: [
+        'High, "Root certificate added to a trust store" on WEB01 by svc-deploy: the registry key holds the thumbprint. It matches your internal root deployed by Group Policy, so set False positive with the note "internal root, GPO Default Domain Policy" and suppress it on WEB01 for 365 days.',
+        'Critical, "Certificate theft or forgery tool" on HOST01: the command line runs certipy req with a template and another user\'s name. Isolate HOST01, revoke the certificate it requested, reset the account and set Investigating with the incident ticket in the note.',
+        'Medium, "New secret or certificate on an Entra app" on Contoso Payroll: the app owner rotated the secret two weeks before it expired. Resolved, note "planned rotation, CHG0042".'
+      ],
+      why: 'Certificates and keys are credentials. Most attacks on them leave traces in endpoint and audit logs long before anything expires or breaks. This page watches for those traces, ties each one to the certificate inventory, and keeps the triage trail (who looked, what they decided, what was tuned out and why) that an incident review or an auditor asks for.'
+    },
+
+    adcstargets: {
+      what: 'The list of AD CS certificate authorities the audit reads. Each target is one CA: a Hyper-V VM on the Docker host reached by PowerShell Direct (never over the network), or the Docker host itself, with the vault secret that holds its login. Every enabled target is audited once a day, and within 15 minutes of being added or of Run now, and feeds the AD CS hardening, Issued certificates review, CA hierarchy and health, and Findings pages.',
+      use: [
+        'To audit a new CA or forest: type a name, the VM name, the vault secret name and the owner of its findings, then press Add target.',
+        'Store the login once on the Docker host with the Set-Secret command shown (you type the password into Windows; c360 never sees it). The login must be a full PSCredential.',
+        'Check Last run: OK with a forest name means it worked; Failed shows why (VM off, login missing, not a CA).',
+        'Pause a target to stop auditing it without losing its history; Remove takes it off the list.'
+      ],
+      examples: [
+        'A new forest with CA VM "FAB-CA01": add it with secret "fabrikam-ca-admin", owner "Fabrikam PKI", run Set-Secret on the Docker host, and within 15 minutes its templates, issued certificates and health appear next to the other forests.',
+        'Last run Failed: "CA VM FAB-CA01 is Off". Start the VM (the audit never starts or changes one) and press Run now.'
+      ],
+      why: 'Most organisations have more than one CA, and a forgotten one is the one that gets abused. Making a new CA one form away keeps the audit complete, and the owner on each target is who the findings go to.'
+    },
+
     collectors: {
       what: 'A collector is a small read-only script that reads one source (a certificate authority, a computer\'s certificate stores, an HSM, a cloud vault, public logs, a ticket system) and hands what it found to c360. Each row is one collector\'s latest run: which computer ran it, when, how many certificates, keys, tickets or secret names it found, and any problem it hit. Every other page is built from these results.',
       use: [

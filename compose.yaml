@@ -21,6 +21,7 @@ services:
     environment:
       C360_HOST: ${C360_HOST:-c360-host}
       C360_ACME_CONTACT: ${C360_ACME_CONTACT:-}
+      C360_SECRET_VAULT: ${C360_SECRET_VAULT:-c360}                         # vault NAME on the Docker host (for the commands the AD CS targets page shows; no secret)
       C360_ALLOWED_HOSTS: ${C360_ALLOWED_HOSTS:-}                          # extra DNS names for the dashboard (localhost and IPs always work)
       # Entra tenant scan (entra collector). IDs are not secret; the client secret comes in as the f360_client_secret
       # file below (F360_CLIENT_SECRET_FILE). No F360_TENANT_ID = the fictional sample tenant, marked as sample.

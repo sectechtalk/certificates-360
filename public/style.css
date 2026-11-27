@@ -208,3 +208,26 @@ button.busy::before, .activity::before, .busy-text::before { content:''; display
 .busy-error { margin-left:8px; color:var(--crit); font-size:var(--text-xs); }
 @media (forced-colors: active) { button.busy, button.busy:disabled { color:ButtonText; border-color:Highlight; } .busy-error { color:CanvasText; } }
 @media (prefers-reduced-motion: reduce) { button.busy::before, .activity::before, .busy-text::before { animation:none; border-right-color:currentColor; opacity:.6; } button:active:not(:disabled) { transform:none; } }
+/* AD CS: CA hierarchy tree and the findings trend chart */
+.ca-tree, .ca-tree ul { list-style:none; margin:6px 0; }
+.ca-tree { padding-left:0; }
+.ca-tree ul { padding-left:22px; border-left:1px solid var(--line); margin-left:8px; }
+.ca-tree li { padding:4px 0; }
+svg.trend { width:100%; max-width:760px; height:auto; display:block; }
+svg.trend .grid-line { stroke:var(--line); }
+svg.trend .axis, svg.trend .legend { font-size:var(--text-xs); fill:var(--muted); }
+svg.trend .line { fill:none; stroke-width:2; }
+svg.trend .sev-critical { stroke:var(--crit); } svg.trend .legend.sev-critical { fill:var(--crit); stroke:none; }
+svg.trend .sev-high { stroke:#d9480f; } svg.trend .legend.sev-high { fill:#d9480f; stroke:none; }
+svg.trend .sev-medium { stroke:var(--warn); } svg.trend .legend.sev-medium { fill:var(--warn); stroke:none; }
+svg.trend .sev-low { stroke:var(--info); } svg.trend .legend.sev-low { fill:var(--info); stroke:none; }
+svg.trend .sev-open { stroke:var(--fg); stroke-dasharray:5 3; stroke-width:2.5; } svg.trend .legend.sev-open { fill:var(--fg); stroke:none; stroke-dasharray:none; }
+
+/* Detections: MITRE ATT&CK coverage grid and alert evidence */
+.attack-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:12px; }
+.attack-col h3 { margin:0 0 6px; }
+.attack-cell { border:1px solid var(--line); border-radius:6px; padding:6px 8px; margin-bottom:6px; }
+.attack-cell.on { border-left:4px solid var(--ok); }
+.attack-cell.off { border-left:4px solid var(--line); opacity:.75; }
+dl.evidence { display:grid; grid-template-columns:max-content 1fr; gap:2px 10px; margin:0; }
+dl.evidence dd { margin:0; overflow-wrap:anywhere; }

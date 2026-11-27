@@ -1,20 +1,22 @@
 // Runs the collectors inside the container on a timer (C360_COLLECT_MINUTES, 0 = off) and keeps the last result
 // for /api/collect. One run at a time; a run that hangs is killed after 20 minutes.
-// The entra and keyvault sources run in Node (entra: the shared @sectechtalk/f360-collector package), first and on
+// The entra, keyvault and detections sources run in Node (entra: the shared @sectechtalk/f360-collector package), first and on
 // their own, so a slow TLS sweep never delays them; every other source runs in PowerShell (collectors/Invoke-C360Collect.ps1).
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { collectEntra, writeEnvelope } from './entra.mjs';
 import { collectKeyVaults, keyVaultNames } from './keyvault.mjs';
+import { collectDetections } from './detections.mjs';
 
 export function splitSources(sources) {
   const list = String(sources || '').split(',').map(s => s.trim()).filter(Boolean);
-  return { entra: list.includes('entra'), keyvault: list.includes('keyvault'), pwsh: list.filter(s => s !== 'entra' && s !== 'keyvault').join(',') };
+  const node = ['entra', 'keyvault', 'detections'];
+  return { entra: list.includes('entra'), keyvault: list.includes('keyvault'), detections: list.includes('detections'), pwsh: list.filter(s => !node.includes(s)).join(',') };
 }
 
 export function createScheduler({ root, minutes = Number(process.env.C360_COLLECT_MINUTES || 0),
-  sources = process.env.C360_COLLECT_SOURCES || 'pkilab,luna,ct,file,tlsscan,entra,keyvault', run = defaultRun,
-  runEntra = defaultRunEntra, runKeyVault = defaultRunKeyVault } = {}) {
+  sources = process.env.C360_COLLECT_SOURCES || 'pkilab,luna,ct,file,tlsscan,entra,keyvault,detections', run = defaultRun,
+  runEntra = defaultRunEntra, runKeyVault = defaultRunKeyVault, runDetections = defaultRunDetections } = {}) {
   const state = { enabled: minutes > 0, minutes, sources, running: false, last: null, next: null };
   let timer = null;
 
@@ -30,6 +32,9 @@ export function createScheduler({ root, minutes = Number(process.env.C360_COLLEC
       }
       if (split.keyvault) {
         try { entraLine += `${await runKeyVault(root)}\n`; } catch (err) { entraLine += `keyvault failed: ${err.message}\n`; }
+      }
+      if (split.detections) {
+        try { entraLine += `${await runDetections(root)}\n`; } catch (err) { entraLine += `detections failed: ${err.message}\n`; }
       }
       const { code, output } = split.pwsh ? await run(root, split.pwsh) : { code: 0, output: '' };
       state.last = { reason, started: started.toISOString(), finished: new Date().toISOString(), exitCode: code,
@@ -63,6 +68,14 @@ async function defaultRunKeyVault(root) {
   const e = await collectKeyVaults();
   writeEnvelope(e, inbox);
   return `keyvault: ${e.secrets.length} names${e.errors.length ? `, problems: ${e.errors.join(' | ')}` : ''}`;
+}
+
+async function defaultRunDetections(root) {
+  const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
+  const e = await collectDetections();
+  writeEnvelope(e, inbox);
+  const by = st => e.detections.runs.filter(r => r.state === st).length;
+  return `detections: ${by('ok')} rules ran, ${e.detections.hits.length} hits${by('permission') ? `, ${by('permission')} need a Graph permission` : ''}${by('error') ? `, ${by('error')} failed` : ''}${e.errors.length ? `, problems: ${e.errors.join(' | ')}` : ''}`;
 }
 
 function defaultRun(root, sources) {

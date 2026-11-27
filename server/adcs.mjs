@@ -15,6 +15,7 @@
 //                           Enroll, AutoEnroll, AllExtendedRights
 //   CA permissions:        ManageCA, ManageCertificates, Auditor, Operator, Read, Enroll
 import { createHash } from 'node:crypto';
+import { cleanIssued, cleanHealth, cleanPki, reviewIssued, caHealth, healthFindings } from './adcs-ca.mjs';
 
 export const ADCS_SCHEMA = 'c360.adcs/1';
 export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
@@ -71,7 +72,7 @@ export function cleanAdcs(raw) {
   const templates = arr(raw.templates).slice(0, 500).map(t => {
     const name = str(t?.name, 200);
     if (!name) return null;
-    return { name, displayName: str(t.displayName, 200) || name, schemaVersion: int(t.schemaVersion), nameFlag: int(t.nameFlag), enrollmentFlag: int(t.enrollmentFlag),
+    return { name, displayName: str(t.displayName, 200) || name, oid: /^\d+(\.\d+)+$/.test(String(t.oid || '')) ? String(t.oid) : null, schemaVersion: int(t.schemaVersion), nameFlag: int(t.nameFlag), enrollmentFlag: int(t.enrollmentFlag),
       privateKeyFlag: int(t.privateKeyFlag), raSignature: int(t.raSignature), ekus: oids(t.ekus), appPolicies: oids(t.appPolicies),
       issuancePolicies: oids(t.issuancePolicies), owner: cleanPrincipal(t.owner), aces: cleanAces(t.aces) };
   }).filter(Boolean);
@@ -94,8 +95,18 @@ export function cleanAdcs(raw) {
   const oidGroupLinks = arr(raw.oidGroupLinks).slice(0, 100)
     .map(o => (o && /^\d+(\.\d+)+$/.test(String(o.oid || '')) && str(o.group) ? { oid: String(o.oid), name: str(o.name), group: str(o.group) } : null)).filter(Boolean);
   const forest = raw.forest && typeof raw.forest === 'object' ? { name: str(raw.forest.name, 255), domains: list(raw.forest.domains, 255, 50) } : { name: null, domains: [] };
-  return { forest, templates, cas, containers, oidGroupLinks, collectedFrom: str(raw.collectedFrom, 100) };
+  const tg = raw.target && typeof raw.target === 'object' ? raw.target : null;
+  const target = tg && str(tg.id, 64) ? { id: str(tg.id, 64), name: str(tg.name, 100), owner: str(tg.owner, 100), connect: tg.connect === 'local' ? 'local' : 'hyperv', vm: str(tg.vm, 100) } : null;
+  return { forest, templates, cas, containers, oidGroupLinks, collectedFrom: str(raw.collectedFrom, 100),
+    issued: cleanIssued(raw.issued), health: cleanHealth(raw.health), pki: cleanPki(raw.pki), target };
 }
+
+// A WriteProperty scoped to an extended right (not an attribute) writes nothing: Windows stores the stock Enroll and
+// AutoEnroll permissions as ReadProperty|WriteProperty|ExtendedRight on the Certificate-Enrollment/-AutoEnrollment
+// rights GUID. Only unscoped WriteProperty or one scoped to a real attribute counts as a write.
+const NOT_A_WRITE = new Set(['writeproperty:certificate-enrollment', 'writeproperty:certificate-autoenrollment']);
+const isWrite = r => !NOT_A_WRITE.has(String(r).toLowerCase());
+const realWrites = aces => (aces || []).map(a => ({ ...a, rights: a.rights.filter(isWrite) }));
 
 // ---- Template facts ----
 const bit = (v, b) => ((Number(v) >>> 0) & b) !== 0;
@@ -103,9 +114,9 @@ export function templateFacts(t) {
   const ekus = [...new Set([...(t.ekus || []), ...(t.appPolicies || [])])];
   const allowed = r => (t.aces || []).filter(a => a.type === 'Allow' && a.rights.some(x => r.includes(x)));
   const enroll = allowed(['Enroll', 'AutoEnroll', 'AllExtendedRights', 'GenericAll']).map(a => ({ ...a, cls: principalClass(a.sid), label: principalName(a) }));
-  const write = allowed(['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner']).concat(allowed(['WriteProperty']))
-    .concat((t.aces || []).filter(a => a.type === 'Allow' && a.rights.some(x => /^WriteProperty:/.test(x))))
-    .map(a => ({ ...a, cls: principalClass(a.sid), label: principalName(a) }));
+  const writeAces = realWrites(t.aces);
+  const write = writeAces.filter(a => a.type === 'Allow' && a.rights.some(x => ['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner', 'WriteProperty'].includes(x) || /^WriteProperty:/.test(x)))
+    .map(a => ({ ...a, rights: a.rights.filter(x => !['Enroll', 'AutoEnroll', 'AllExtendedRights'].includes(x)), cls: principalClass(a.sid), label: principalName(a) }));
   return {
     ekus,
     noEku: ekus.length === 0,
@@ -132,7 +143,7 @@ const names = ps => ps.map(p => p.label).join(', ');
 const bySpread = (ps, broad, other) => (ps.some(p => p.cls === 'broad') ? broad : other);
 
 // ---- Findings ----
-export function auditAdcs(data, { collectedAt = null, host = null } = {}) {
+export function auditAdcs(data, { collectedAt = null, host = null, now = new Date() } = {}) {
   if (!data) return null;
   const findings = [];
   const publishedOn = new Map();
@@ -228,7 +239,11 @@ export function auditAdcs(data, { collectedAt = null, host = null } = {}) {
   const controls = [];
   for (const ca of data.cas) {
     const base = { objectType: 'ca', object: ca.name, cas: [ca.name], published: true };
-    const caWriters = dedupe(cleanTyped(ca.aces, ['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner', 'WriteProperty'])).filter(p => p.cls !== 'admin');
+    // The CA's own computer account gets write rights on its own enrollment object at setup; whoever owns that host
+    // already holds Manage CA, so it is not an escalation path.
+    const host = String(ca.dnsHostName || '').split('.')[0].toLowerCase();
+    const self = p => { const l = String(p.label || '').toLowerCase(); return !!host && (l === `${host}$` || l.endsWith(`\\${host}$`)); };
+    const caWriters = dedupe(cleanTyped(realWrites(ca.aces), ['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner', 'WriteProperty'])).filter(p => p.cls !== 'admin' && !self(p));
     if (caWriters.length) add({ ...base, esc: 'ESC5', objectType: 'ca-object', severity: bySpread(caWriters, 'critical', 'high'), principals: names(caWriters),
       title: 'Non-admins can change the CA object in Active Directory',
       detail: `Enrollment service object of ${ca.name}: ${caWriters.map(w => `${w.label} (${w.rights.join(', ')})`).join('; ')}. Write access here lets someone publish any template on this CA.`,
@@ -273,7 +288,7 @@ export function auditAdcs(data, { collectedAt = null, host = null } = {}) {
 
   // ---- PKI containers (ESC5) ----
   for (const c of data.containers) {
-    const w = dedupe(cleanTyped(c.aces, ['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner', 'WriteProperty'])).filter(p => p.cls !== 'admin');
+    const w = dedupe(cleanTyped(realWrites(c.aces), ['GenericAll', 'GenericWrite', 'WriteDacl', 'WriteOwner', 'WriteProperty'])).filter(p => p.cls !== 'admin');
     const owner = c.owner && principalClass(c.owner.sid) !== 'admin' ? [{ label: principalName(c.owner), cls: principalClass(c.owner.sid), rights: ['Owner'] }] : [];
     const ps = [...w, ...owner];
     if (ps.length) add({ esc: 'ESC5', objectType: 'container', object: c.name, cas: [], published: true, severity: bySpread(ps, 'critical', 'high'), principals: names(ps),
@@ -292,7 +307,78 @@ export function auditAdcs(data, { collectedAt = null, host = null } = {}) {
     templates: templates.length, published: templates.filter(t => t.published).length, riskyTemplates: templates.filter(t => t.esc.length && t.published).length,
     controlsPass: controls.filter(c => c.status === 'pass').length, controlsFail: controls.filter(c => c.status === 'fail').length,
     controlsWarn: controls.filter(c => c.status === 'warn').length, controls: controls.length };
-  return { summary, findings, templates, controls, cas: data.cas.map(c => ({ name: c.name, dnsHostName: c.dnsHostName, domain: c.domain, local: c.local, published: c.published.length })), forest: data.forest, collectedFrom: data.collectedFrom };
+  // Issued certificates review and CA health (item 1 and 2): same run, same forest.
+  const tplRows = templates.map(t => ({ ...t, oid: data.templates.find(x => x.name === t.name)?.oid || null }));
+  const issued = reviewIssued(data.issued, { templates: tplRows, forest: data.forest.name, now });
+  const localCa = data.cas.find(c => c.local);
+  const health = caHealth({ health: data.health, pki: data.pki, cas: data.cas, forest: data.forest.name, security: localCa?.security || [], now });
+  summary.issued = issued?.summary || null;
+  summary.healthFail = health.checks.filter(c => c.status === 'fail').length;
+  summary.healthWarn = health.checks.filter(c => c.status === 'warn').length;
+  summary.healthPass = health.checks.filter(c => c.status === 'pass').length;
+  return { summary, findings, templates, controls, cas: data.cas.map(c => ({ name: c.name, dnsHostName: c.dnsHostName, domain: c.domain, local: c.local, published: c.published.length })), forest: data.forest, collectedFrom: data.collectedFrom,
+    target: data.target, issued, health };
+}
+// ---- Several forests: one audit per forest (each from its own adcsaudit run), shown as one page ----
+// runs: [{ data (cleanAdcs output), collectedAt, host }]. Every finding, template, control and CA is tagged with its
+// forest. With more than one forest, finding ids carry the forest so the same template name in two forests stays apart.
+export function auditAdcsForests(runs, now = new Date()) {
+  const audits = (runs || []).filter(r => r && r.data).map(r => auditAdcs(r.data, { collectedAt: r.collectedAt, host: r.host, now }))
+    .sort((a, b) => String(a.forest.name || a.collectedFrom || '').localeCompare(String(b.forest.name || b.collectedFrom || '')));
+  if (!audits.length) return null;
+  const many = audits.length > 1;
+  const nameOf = a => a.forest.name || a.collectedFrom || 'unknown forest';
+  const tagged = audits.map(a => {
+    const forest = nameOf(a);
+    return { ...a, forestName: forest,
+      findings: a.findings.map(f => ({ ...f, forest, id: many ? `${forest}|${f.id}`.toLowerCase() : f.id })),
+      templates: a.templates.map(t => ({ ...t, forest })),
+      controls: a.controls.map(c => ({ ...c, forest, id: many ? `${forest}|${c.id}`.toLowerCase() : c.id })),
+      cas: a.cas.map(c => ({ ...c, forest })),
+      issued: a.issued ? { ...a.issued, findings: a.issued.findings.map(f => ({ ...f, forest, id: many ? `${forest}|${f.id}`.toLowerCase() : f.id })) } : null,
+      health: { ...a.health, checks: a.health.checks.map(c => ({ ...c, forest, id: many ? `${forest}|${c.id}`.toLowerCase() : c.id })) } };
+  });
+  const forests = tagged.map(a => ({ name: a.forestName, domains: a.forest.domains, collectedAt: a.summary.collectedAt, host: a.summary.host, collectedFrom: a.collectedFrom,
+    cas: a.cas.map(c => c.name), critical: a.summary.critical, high: a.summary.high, target: a.target }));
+  // Items 1 and 2 across forests: one list of reviewed certificates, one hierarchy per forest, one list of health checks.
+  const review = {
+    rows: tagged.flatMap(a => a.issued?.rows || []),
+    findings: tagged.flatMap(a => a.issued?.findings || []),
+    perCa: tagged.filter(a => a.issued).map(a => ({ ...a.issued.summary, forest: a.forestName, collectedAt: a.summary.collectedAt })),
+    missing: tagged.filter(a => !a.issued).map(a => a.forestName)
+  };
+  const health = {
+    forests: tagged.map(a => ({ forest: a.forestName, ca: a.health.ca, type: a.health.type || null, keyStorage: a.health.keyStorage || null, keyProvider: a.health.keyProvider || null,
+      crlSchedule: a.health.crlSchedule || null, maxIssuedDays: a.health.maxIssuedDays ?? null, hierarchy: a.health.hierarchy, roles: a.health.roles, collectedAt: a.summary.collectedAt })),
+    checks: tagged.flatMap(a => a.health.checks)
+  };
+  const SEVO = s => SEVERITIES.indexOf(s);
+  review.findings.sort((a, b) => SEVO(a.severity) - SEVO(b.severity) || a.forest.localeCompare(b.forest) || a.title.localeCompare(b.title));
+  const HO = { fail: 0, warn: 1, info: 2, pass: 3 };
+  health.checks.sort((a, b) => HO[a.status] - HO[b.status] || SEVO(a.severity) - SEVO(b.severity) || a.forest.localeCompare(b.forest) || a.title.localeCompare(b.title));
+  const reviewSummary = { certificates: review.rows.length, valid: review.rows.filter(r => r.valid).length, flagged: review.rows.filter(r => r.valid && r.flags.length).length,
+    findings: review.findings.length, critical: review.findings.filter(f => f.severity === 'critical').length, high: review.findings.filter(f => f.severity === 'high').length,
+    cas: review.perCa.length, logon: review.rows.filter(r => r.valid && r.auth).length };
+  const healthSummary = { fail: health.checks.filter(c => c.status === 'fail').length, warn: health.checks.filter(c => c.status === 'warn').length, pass: health.checks.filter(c => c.status === 'pass').length,
+    checks: health.checks.length, cas: health.forests.reduce((n, f) => n + f.hierarchy.length, 0),
+    expiringSoon: health.forests.flatMap(f => f.hierarchy).filter(n => n.daysLeft !== null && n.daysLeft < 365).length };
+  if (!many) {
+    const one = tagged[0];
+    return { ...one, forests, review, health, summary: { ...one.summary, review: reviewSummary, health: healthSummary }, targets: forests.map(f => f.target).filter(Boolean) };
+  }
+  const order = s => SEVERITIES.indexOf(s);
+  const findings = tagged.flatMap(a => a.findings)
+    .sort((a, b) => order(a.severity) - order(b.severity) || a.esc.localeCompare(b.esc, 'en', { numeric: true }) || a.forest.localeCompare(b.forest) || a.object.localeCompare(b.object));
+  const sum = k => tagged.reduce((n, a) => n + (Number(a.summary[k]) || 0), 0);
+  const times = tagged.map(a => a.summary.collectedAt).filter(Boolean).sort();
+  const summary = { collectedAt: times[0] || null, newestAt: times[times.length - 1] || null, host: [...new Set(tagged.map(a => a.summary.host).filter(Boolean))].join(', ') || null,
+    forest: forests.map(f => f.name).join(', '), forests: forests.length, domains: sum('domains'), cas: sum('cas'),
+    critical: sum('critical'), high: sum('high'), medium: sum('medium'), low: sum('low'), findings: findings.length,
+    templates: sum('templates'), published: sum('published'), riskyTemplates: sum('riskyTemplates'),
+    controlsPass: sum('controlsPass'), controlsFail: sum('controlsFail'), controlsWarn: sum('controlsWarn'), controls: sum('controls') };
+  return { summary: { ...summary, review: reviewSummary, health: healthSummary }, findings, templates: tagged.flatMap(a => a.templates), controls: tagged.flatMap(a => a.controls), cas: tagged.flatMap(a => a.cas),
+    forest: { name: summary.forest, domains: tagged.flatMap(a => a.forest.domains) }, forests, review, health, targets: forests.map(f => f.target).filter(Boolean),
+    collectedFrom: tagged.map(a => a.collectedFrom).filter(Boolean).join(', ') || null };
 }
 function cleanTyped(aces, rights) {
   return (aces || []).filter(a => a.type === 'Allow' && a.rights.some(r => rights.includes(r) || (rights.includes('WriteProperty') && /^WriteProperty:/.test(r))))
@@ -345,20 +431,20 @@ export function adcsEvidence(audit, now = new Date()) {
     title: 'AD CS hardening audit',
     control: 'Certificate services are configured against known attack paths (ESC1-ESC16) and NTLM relay (KB5005413)',
     exportedAt: now.toISOString(), collectedAt: audit?.summary?.collectedAt || null, collectedBy: audit?.summary?.host || null,
-    forest: audit?.forest || null, cas: audit?.cas || [], summary: audit?.summary || null,
+    forest: audit?.forest || null, forests: audit?.forests || [], cas: audit?.cas || [], summary: audit?.summary || null,
     method: 'Read-only: LDAP reads of the configuration partition and registry/IIS reads on the CA. Nothing was changed.',
-    findings: (audit?.findings || []).map(f => ({ id: f.id, severity: f.severity, esc: f.esc, object: f.object, objectType: f.objectType, title: f.title, principals: f.principals, detail: f.detail, fix: f.fix, reference: f.reference, mitre: f.mitre })),
-    controls: (audit?.controls || []).map(c => ({ id: c.id, ca: c.ca, title: c.title, status: c.status, detail: c.detail })),
-    templates: (audit?.templates || []).map(t => ({ name: t.name, published: t.published, cas: t.cas, esc: t.esc, enroll: t.enroll.map(p => p.label) }))
+    findings: (audit?.findings || []).map(f => ({ id: f.id, forest: f.forest || null, severity: f.severity, esc: f.esc, object: f.object, objectType: f.objectType, title: f.title, principals: f.principals, detail: f.detail, fix: f.fix, reference: f.reference, mitre: f.mitre })),
+    controls: (audit?.controls || []).map(c => ({ id: c.id, forest: c.forest || null, ca: c.ca, title: c.title, status: c.status, detail: c.detail })),
+    templates: (audit?.templates || []).map(t => ({ name: t.name, forest: t.forest || null, published: t.published, cas: t.cas, esc: t.esc, enroll: t.enroll.map(p => p.label) }))
   };
   const body = JSON.stringify(evidence);
   return { sha256: createHash('sha256').update(body).digest('hex'), hashOf: 'JSON.stringify(evidence), UTF-8', evidence };
 }
 const csvCell = v => { const s = v === null || v === undefined ? '' : String(v); return /[",\n\r]/.test(s) || /^[=+\-@]/.test(s) ? `"${s.replace(/^([=+\-@])/, "'$1").replace(/"/g, '""')}"` : s; };
 export function adcsEvidenceCsv(audit, now = new Date()) {
-  const rows = [['record', 'severity_or_status', 'check', 'object', 'title', 'principals', 'detail', 'fix', 'reference']];
-  for (const f of audit?.findings || []) rows.push(['finding', f.severity, f.esc, f.object, f.title, f.principals, f.detail, f.fix, f.reference]);
-  for (const c of audit?.controls || []) rows.push(['control', c.status, c.control, c.ca, c.title, '', c.detail, c.fix, c.reference]);
+  const rows = [['record', 'severity_or_status', 'check', 'forest', 'object', 'title', 'principals', 'detail', 'fix', 'reference']];
+  for (const f of audit?.findings || []) rows.push(['finding', f.severity, f.esc, f.forest || audit?.forest?.name || '', f.object, f.title, f.principals, f.detail, f.fix, f.reference]);
+  for (const c of audit?.controls || []) rows.push(['control', c.status, c.control, c.forest || audit?.forest?.name || '', c.ca, c.title, '', c.detail, c.fix, c.reference]);
   const body = rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
   const sha = createHash('sha256').update(body).digest('hex');
   return `# AD CS hardening audit evidence, exported ${now.toISOString()}, collected ${audit?.summary?.collectedAt || 'never'}; sha256 of the lines below: ${sha}\r\n${body}`;

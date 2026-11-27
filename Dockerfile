@@ -15,7 +15,7 @@ RUN apt-get update \
  && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production PORT=3360 C360_BIND=0.0.0.0 C360_INBOX=/data/inbox C360_TESTS=/data/tests C360_CSR=/data/csr \
-    C360_COLLECT_MINUTES=60 C360_COLLECT_SOURCES=pkilab,luna,ct,file,tlsscan,entra,keyvault \
+    C360_COLLECT_MINUTES=60 C360_COLLECT_SOURCES=pkilab,luna,ct,file,tlsscan,entra,keyvault,detections \
     C360_LUNA_CLIENT=/opt/luna ChrystokiConfigurationPath=/opt/luna C360_LUNA_PIN_FILE=/run/secrets/luna_co_pin \
     F360_CLIENT_SECRET_FILE=/run/secrets/f360_client_secret \
     POSHACME_HOME=/data/posh-acme C360_TLS_DIR=/run/c360-tls C360_HTTPS_PORT=3443

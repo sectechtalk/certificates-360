@@ -49,10 +49,12 @@ function New-C360Envelope {
 }
 
 function Write-C360Envelope {
-    <# Writes <collector>-<COMPUTER>.json into the inbox (replacing the previous run) via a temp file, so the server never reads half a file. #>
-    param([Parameter(Mandatory)]$Envelope, [Parameter(Mandatory)][string]$Inbox)
+    <# Writes <collector>-<COMPUTER>[-<Suffix>].json into the inbox (replacing the previous run) via a temp file, so the server never reads half a file.
+       -Suffix keeps several runs of one collector apart (the AD CS audit writes one file per CA VM). #>
+    param([Parameter(Mandatory)]$Envelope, [Parameter(Mandatory)][string]$Inbox, [string]$Suffix)
     New-Item -ItemType Directory -Force -Path $Inbox | Out-Null
-    $name = '{0}-{1}.json' -f $Envelope.collector, $Envelope.host
+    $safe = ($Suffix -replace '[^A-Za-z0-9_.-]', '')
+    $name = if ($safe) { '{0}-{1}-{2}.json' -f $Envelope.collector, $Envelope.host, $safe } else { '{0}-{1}.json' -f $Envelope.collector, $Envelope.host }
     $tmp = Join-Path $Inbox ".$name.tmp"
     $Envelope | ConvertTo-Json -Depth 12 -Compress | Set-Content -LiteralPath $tmp -Encoding utf8NoBOM
     Move-Item -LiteralPath $tmp -Destination (Join-Path $Inbox $name) -Force

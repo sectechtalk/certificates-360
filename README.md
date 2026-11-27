@@ -68,6 +68,32 @@ puts any error next to itself, and the status line at the top names what is runn
   relay checklist per CA (HTTPS only, Extended Protection required, NTLM off, NTLMv1 refused, encrypted RPC requests).
   **Download SOC 2 evidence** exports every finding and check as JSON with a SHA-256 over the evidence, or as CSV.
   Data comes from `tools/Invoke-C360AdcsAudit.ps1` (see "AD CS hardening audit" below).
+- **Issued certificates review**: every certificate each CA issued (valid, or expired in the last 30 days), read from the CA
+  database view and flagged when it came from a risky template, names someone other than its requester, carries a SAN
+  request attribute, was requested on behalf of someone else, is a logon certificate for a privileged account, or lacks
+  the SID extension.
+- **CA hierarchy and health**: roots and issuing CAs per forest, CA certificate and CRL expiry, every CDP / AIA / OCSP
+  address fetched from the CA, key storage provider, CA roles and role separation, CA and Windows audit settings.
+- **Findings and audit report**: one tracker for all AD CS findings (owner, exact fix, status, first seen, closed date
+  set only when a newer audit no longer finds it), a daily trend chart, a printable SOC 2 report
+  (`/api/adcs/report.html`) and a hashed evidence pack (`/api/adcs/evidence-pack.zip`).
+- **AD CS targets**: the CAs the audit reads (`data/tests/adcs-targets.json`). Add a CA from the page (VM name, vault
+  secret name, owner); the scheduled task "c360 AD CS audit" runs every 15 minutes and audits each target once a day,
+  or within 15 minutes of being added or of Run now. Passwords stay in the vault on the Docker host.
+
+### Detect and respond
+- **Detections**: hunting rules for certificate, private key and app credential abuse, each mapped to MITRE ATT&CK:
+  private key exported to a file (certutil -exportPFX, Export-PfxCertificate), certificate theft or forgery tools
+  (Mimikatz crypto::, Certify, Certipy, SharpDPAPI, ForgeCert), root certificate added to a trust store, key files
+  written, certutil used as a downloader, new secrets or certificates on Entra apps and service principals, domain
+  federation changes, and public certificates for your domains that nobody accounts for. The rules run read-only
+  against Microsoft Defender advanced hunting (KQL through Microsoft Graph `runHuntingQuery`, included with Defender
+  for Endpoint P2, no SIEM needed), the Entra audit log and c360's own inventory, and look back one day on every
+  collection. Each alert has the evidence, why it matters, likely false positives and what to do; people set a status
+  (False positive and Resolved need a note) and tune noisy rules with **Suppress similar** (a reason is required and
+  it ends on its own). A MITRE ATT&CK coverage grid shows which techniques are watched. One-time setup:
+  `tools/Grant-C360DetectionsAccess.ps1 -Apply` gives the collector app the read-only Graph permissions
+  `ThreatHunting.Read.All` and `AuditLog.Read.All`; until then only the inventory rules run.
 
 ### Changes
 - **Renewals**: closed-loop renewal of a certificate c360 already knows. Stages: waiting for the CSR, waiting for you
@@ -128,7 +154,7 @@ puts any error next to itself, and the status line at the top names what is runn
   package (`vendor/`, MIT). Certificate, CRL and OCSP parsing use Node's crypto plus a small DER reader
   (`server/pkix.mjs`).
 - **One container** (Debian, PowerShell 7, Posh-ACME, Thales Luna Linux client) runs the dashboard and, hourly, the
-  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra` and `keyvault`.
+  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra`, `keyvault` and `detections`.
 - **Windows host**: scheduled tasks, because a Linux container can't see Windows stores or the host's vault.
   `c360 windows collector` (hourly) runs `windows` (certificate stores and TPM keys), `servicenow` (revocation
   requests) and `secrets` (vault and secret-file names). `c360 host tests` (every minute) answers Windows test
@@ -153,6 +179,7 @@ puts any error next to itself, and the status line at the top names what is runn
 | `keyvault` | Azure Key Vault secret, key and certificate names and dates (Key Vault Reader) | no |
 | `secrets` | SecretManagement vault entries and secret files on the host (names and dates, never values) | no |
 | `servicenow` | "Certificate Revocation" requests (one read-only GET) | no |
+| `detections` | Defender advanced hunting (KQL) and the Entra audit log for certificate, key and app credential abuse (read-only Graph) | no |
 
 ## Security model
 - **Read-only collectors.** Collectors never create keys, import objects, restart services or change a CA.
@@ -344,6 +371,11 @@ When the CA runs as a Hyper-V VM on the Docker host (`C360_CA_VM`, `C360_CA_ADMI
 templates, enrollment services and PKI container permissions from Active Directory (LDAP), the CA's policy and
 interface flags and permissions from its registry, and the web enrollment settings from IIS (`appcmd list`). It changes
 nothing. On a domain-joined CA server, `-Local` runs the same reads there.
+
+More forests: list other CA VMs on the same Docker host in `.env` as `C360_ADCS_TARGETS=CA02=ca02-admin` (VM=secret
+pairs, comma separated; the secret in the same vault is a PSCredential, or a password for `C360_CA_ADMIN_USER`). Each
+CA writes its own `adcsaudit-<COMPUTER>-<VM>.json`, the daily task audits them all, and the page shows every forest
+side by side (Forest column, per-forest audit time, one SOC 2 evidence file covering all of them).
 
 ### Test
 ```powershell
