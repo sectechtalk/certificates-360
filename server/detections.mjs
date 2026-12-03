@@ -1,9 +1,13 @@
 // Detections: hunting rules for certificate, private key and app credential abuse, each mapped to MITRE ATT&CK.
-// Three sources, all read-only:
+// Five sources, all read-only:
 //   defender   Microsoft Defender XDR advanced hunting (KQL) through Microsoft Graph POST /security/runHuntingQuery.
 //              Included with Defender for Endpoint P2 / Microsoft 365 Defender: 30 days of data, no SIEM, no cost.
 //              Needs the Graph application permission ThreatHunting.Read.All on the collector app.
 //   entra      the Entra audit log (Graph GET /auditLogs/directoryAudits). Needs AuditLog.Read.All.
+//   aws        AWS CloudTrail event history (LookupEvents, free, 90 days of management events) through the same
+//              read-only IAM user as the AWS collector (server/aws.mjs). Needs cloudtrail:LookupEvents.
+//   gcp        Google Cloud Admin Activity audit logs (Cloud Logging entries.list, free, always on) through the same
+//              service account as the Google Cloud collector (server/gcp.mjs). Needs roles/logging.viewer.
 //   inventory  c360's own inventory: no extra permission, works as soon as the collectors run.
 // The detections collector runs in the container's schedule (like entra and keyvault) and writes one envelope
 // (detections-<host>.json) with each rule's run result and its hits. People triage the hits on the Detections page:
@@ -14,13 +18,16 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { entraSettings } from './entra.mjs';
+import { lookupCloudTrail, awsSettings, AWS_SETUP } from './aws.mjs';
+import { readAuditLogs, gcpSettings, GCP_SETUP } from './gcp.mjs';
 
 const ENVELOPE_SCHEMA = 'c360.envelope/1';
 export const DETECTIONS_COLLECTOR = 'detections';
 export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
 export const ALERT_STATUSES = ['New', 'Investigating', 'False positive', 'Resolved'];
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-export const PERMISSION = { defender: 'ThreatHunting.Read.All', entra: 'AuditLog.Read.All' };
+export const PERMISSION = { defender: 'ThreatHunting.Read.All', entra: 'AuditLog.Read.All', aws: 'cloudtrail:LookupEvents', gcp: 'roles/logging.viewer' };
+export const SETUP = { aws: AWS_SETUP, gcp: GCP_SETUP };
 const GRANT_SCRIPT = 'tools/Grant-C360DetectionsAccess.ps1';
 const DAY = 86400000;
 
@@ -34,9 +41,14 @@ export const TECHNIQUES = {
   'T1098.001': { name: 'Account Manipulation: Additional Cloud Credentials', tactic: 'Persistence' },
   'T1484.002': { name: 'Domain or Tenant Policy Modification: Trust Modification', tactic: 'Privilege Escalation' },
   'T1588.004': { name: 'Obtain Capabilities: Digital Certificates', tactic: 'Resource Development' },
-  'T1587.003': { name: 'Develop Capabilities: Digital Certificates', tactic: 'Resource Development' }
+  'T1587.003': { name: 'Develop Capabilities: Digital Certificates', tactic: 'Resource Development' },
+  'T1078.004': { name: 'Valid Accounts: Cloud Accounts', tactic: 'Initial Access' },
+  'T1098.003': { name: 'Account Manipulation: Additional Cloud Roles', tactic: 'Persistence' },
+  'T1555.006': { name: 'Credentials from Password Stores: Cloud Secrets Management Stores', tactic: 'Credential Access' },
+  'T1557': { name: 'Adversary-in-the-Middle', tactic: 'Credential Access' },
+  'T1485': { name: 'Data Destruction', tactic: 'Impact' }
 };
-export const TACTIC_ORDER = ['Resource Development', 'Persistence', 'Privilege Escalation', 'Defense Evasion', 'Credential Access', 'Command and Control'];
+export const TACTIC_ORDER = ['Resource Development', 'Initial Access', 'Persistence', 'Privilege Escalation', 'Defense Evasion', 'Credential Access', 'Command and Control', 'Impact'];
 
 // Columns every Defender rule projects, so one mapper turns any row into a hit.
 const PROJECT = '| project Timestamp, DeviceName, AccountName, FileName, FolderPath, CommandLine, RegistryKey, SHA256, ReportId';
@@ -117,6 +129,62 @@ ${PROJECT}
     falsePositives: 'A planned move to or from AD FS or another identity provider. These are rare and always have a change ticket.',
     response: ['Confirm the change with the identity team.', 'If not planned: set the domain back to managed, revoke all sessions for its users, and review recent sign-ins that came through federation.'],
     audit: /set domain authentication|set federation settings on domain/i },
+  { id: 'A1', source: 'aws', severity: 'medium', mitre: ['T1555.006'],
+    title: 'AWS secret value read by a person',
+    what: 'Secrets Manager GetSecretValue (or BatchGetSecretValue) called by an IAM user, the root user or an IAM Identity Center sign-in, not by an application role. People rarely need to read a secret value; an attacker with stolen keys reads them all.',
+    falsePositives: 'An administrator checking a value during setup or an incident. Applications normally use roles, so a person reading a secret should be rare and explainable.',
+    response: ['Ask the person (Actor) why they read it, and match the time to a change ticket.', 'If nobody can explain it: rotate the secret (Secrets page shows how), disable the access key or sign-in that read it, and look at what else that identity did in CloudTrail Event history.'],
+    events: ['GetSecretValue', 'BatchGetSecretValue'] },
+  { id: 'A2', source: 'aws', severity: 'high', mitre: ['T1098.001'],
+    title: 'New AWS access key or signing certificate for an IAM user',
+    what: 'IAM CreateAccessKey, UploadSigningCertificate or CreateServiceSpecificCredential: a new long-lived credential for an IAM user. With it, someone can call AWS as that user from anywhere, and it survives a password reset.',
+    falsePositives: 'Planned key rotation (c360\'s own setup script makes the c360-collector key; suppress that user with a reason).',
+    response: ['Check who created it (Actor) and for which user (On).', 'If not planned: deactivate the new key in IAM > Users > Security credentials, then review CloudTrail for calls made with it.'],
+    events: ['CreateAccessKey', 'UploadSigningCertificate', 'CreateServiceSpecificCredential'], global: true },
+  { id: 'A3', source: 'aws', severity: 'high', mitre: ['T1485'],
+    title: 'AWS KMS key scheduled for deletion or disabled, or secret deleted',
+    what: 'KMS ScheduleKeyDeletion or DisableKey, or Secrets Manager DeleteSecret. Deleting a KMS key makes everything encrypted with it unreadable for good; attackers use this to destroy data or for ransom.',
+    falsePositives: 'Planned clean-up of an unused key or secret. Both have a waiting period, so there is time to cancel.',
+    response: ['Confirm with the owner. If not planned: cancel it now (KMS > the key > Cancel key deletion, then Enable; or restore the secret with RestoreSecret).', 'Find how the actor got the permission and remove it.'],
+    events: ['ScheduleKeyDeletion', 'DisableKey', 'DeleteSecret'] },
+  { id: 'A4', source: 'aws', severity: 'high', mitre: ['T1552.004', 'T1649'],
+    title: 'ACM certificate exported with its private key',
+    what: 'ACM ExportCertificate: the private key of an ACM certificate left AWS (only exportable and private CA certificates allow this). Whoever holds the file can impersonate the certificate until it is revoked.',
+    falsePositives: 'Installing the certificate on a server outside AWS on purpose. Check the change ticket.',
+    response: ['Ask the actor where the key went.', 'If not planned: revoke the certificate, issue a new one, and remove acm:ExportCertificate from the identity that used it.'],
+    events: ['ExportCertificate'] },
+  { id: 'A5', source: 'aws', severity: 'high', mitre: ['T1078.004'],
+    title: 'AWS root user sign-in, or console sign-in without MFA',
+    what: 'A successful AWS console sign-in as the root user (high), or by an IAM user without MFA (medium). The root user can do anything, including closing the account; daily work should use other identities.',
+    falsePositives: 'The account owner doing a root-only task (billing, account settings), such as the one-time c360 setup. Resolve with a note saying which task.',
+    response: ['Confirm the sign-in with the account owner (source IP in the evidence).', 'If it was not them: change the root password, check its MFA device and access keys (there should be none), and review CloudTrail for what happened after the sign-in.'],
+    events: ['ConsoleLogin'], global: true },
+  { id: 'G1', source: 'gcp', severity: 'high', mitre: ['T1098.001'],
+    title: 'Google Cloud service account key created or uploaded',
+    what: 'A new key for a service account. A key lets anyone holding the JSON file act as that service account from anywhere, with no expiry by default.',
+    falsePositives: 'c360\'s own setup script makes the c360-collector key; suppress that service account with a reason. Other keys should be rare: prefer workload identity.',
+    response: ['Check who made it (By) and for which service account (On).', 'If not planned: delete the key (IAM > Service accounts > Keys) and review what the service account did since.'],
+    methods: ['google.iam.admin.v1.CreateServiceAccountKey', 'google.iam.admin.v1.UploadServiceAccountKey'] },
+  { id: 'G2', source: 'gcp', severity: 'high', mitre: ['T1098.003'],
+    title: 'Google Cloud powerful role or secret access granted',
+    what: 'An IAM policy change that adds Owner, Editor, IAM admin, service account key or token roles, or Secret Manager admin or accessor, on the project or a service account, or any grant on a single secret.',
+    falsePositives: 'Planned access changes. Check the member and the role in the evidence against a ticket.',
+    response: ['Read Member and Role in the evidence.', 'If not planned: remove the binding (IAM page, or the secret\'s Permissions tab) and review what the member did since.'],
+    methods: ['SetIamPolicy', 'google.iam.admin.v1.SetIAMPolicy', 'google.cloud.secretmanager.v1.SecretManagerService.SetIamPolicy'] },
+  { id: 'G3', source: 'gcp', severity: 'medium', mitre: ['T1485'],
+    title: 'Google Cloud secret deleted or secret version destroyed',
+    what: 'Secret Manager DeleteSecret, DestroySecretVersion or DisableSecretVersion. Whatever reads that secret stops working; destroyed versions cannot be brought back.',
+    falsePositives: 'Planned clean-up after a rotation.',
+    response: ['Confirm with the owner.', 'If not planned: re-enable the version (a disabled one can be enabled again), create a new version from the source system, and remove the actor\'s Secret Manager admin rights.'],
+    methods: ['google.cloud.secretmanager.v1.SecretManagerService.DeleteSecret', 'google.cloud.secretmanager.v1.SecretManagerService.DestroySecretVersion', 'google.cloud.secretmanager.v1.SecretManagerService.DisableSecretVersion'] },
+  { id: 'G4', source: 'gcp', severity: 'medium', mitre: ['T1557', 'T1587.003'],
+    title: 'Google Cloud load balancer certificate added or swapped',
+    what: 'A certificate was created or deleted in Certificate Manager, a certificate map entry changed, or a load balancer proxy got different SSL certificates. Swapping the certificate on a public load balancer is a way to intercept traffic.',
+    falsePositives: 'Planned renewals of self-managed certificates. Google-managed certificates renew without these calls.',
+    response: ['Open the certificate on the Inventory page and check its issuer and names.', 'If not planned: put the previous certificate back on the proxy or map entry, and review who has Certificate Manager or Compute admin rights.'],
+    methods: ['google.cloud.certificatemanager.v1.CertificateManager.CreateCertificate', 'google.cloud.certificatemanager.v1.CertificateManager.DeleteCertificate',
+      'google.cloud.certificatemanager.v1.CertificateManager.CreateCertificateMapEntry', 'google.cloud.certificatemanager.v1.CertificateManager.UpdateCertificateMapEntry',
+      'v1.compute.sslCertificates.insert', 'v1.compute.targetHttpsProxies.setSslCertificates', 'v1.compute.targetSslProxies.setSslCertificates'] },
   { id: 'I1', source: 'inventory', severity: 'high', mitre: ['T1588.004', 'T1587.003'],
     title: 'Public certificate for your domain that nobody accounts for',
     what: 'Certificate Transparency shows a live public certificate for one of your domains that no collector finds installed, or that a CA you do not use issued. It can be a forgotten service, or someone who got a certificate for your name to phish or intercept.',
@@ -167,6 +235,68 @@ export function hitFromAudit(entry) {
       ['Correlation id', str(entry.correlationId, 60)], ['Audit id', str(entry.id, 100)]].filter(([, v]) => v)) };
 }
 
+// One CloudTrail event (server/aws.mjs lookupCloudTrail) -> a hit for the aws rule that names its event, or null when
+// the rule's condition does not hold (an application role reading a secret, a failed call, a sign-in with MFA).
+const tail = v => String(v || '').split(/[/:]/).filter(Boolean).pop() || '';
+export function hitFromCloudTrail(evt) {
+  const rule = RULES.find(r => r.source === 'aws' && r.events.includes(evt?.name));
+  const at = iso(evt?.at);
+  if (!rule || !at) return null;
+  const d = evt.detail && typeof evt.detail === 'object' ? evt.detail : {};
+  const ui = d.userIdentity || {}, rp = d.requestParameters || {};
+  const issuer = ui.sessionContext?.sessionIssuer?.userName || '';
+  const actor = str(ui.type === 'Root' ? 'root user' : ui.userName || (issuer ? `${issuer}${ui.principalId?.includes(':') ? ` (${ui.principalId.split(':').pop()})` : ''}` : '') || evt.username || ui.arn, 200);
+  let severity, entity;
+  if (d.errorCode && rule.id !== 'A1') return null;     // failed calls changed nothing
+  if (rule.id === 'A1') {
+    const person = ui.type === 'IAMUser' || ui.type === 'Root' || /^AWSReservedSSO_/.test(issuer);
+    if (!person) return null;
+    entity = { kind: 'secret', name: str(tail(rp.secretId) || (Array.isArray(rp.secretIdList) ? rp.secretIdList.map(tail).join(', ') : '') || '(several secrets)', 300) };
+  } else if (rule.id === 'A2') {
+    entity = { kind: 'iam-user', name: str(rp.userName || ui.userName || '(caller)', 200) };
+  } else if (rule.id === 'A3') {
+    entity = evt.name === 'DeleteSecret' ? { kind: 'secret', name: str(tail(rp.secretId), 300) || '(unknown secret)' } : { kind: 'kms-key', name: str(tail(rp.keyId), 300) || '(unknown key)' };
+  } else if (rule.id === 'A4') {
+    entity = { kind: 'certificate', name: str(tail(rp.certificateArn), 300) || '(unknown certificate)' };
+  } else if (rule.id === 'A5') {
+    if (d.responseElements?.ConsoleLogin !== 'Success') return null;
+    if (ui.type === 'Root') severity = 'high';
+    else if (d.additionalEventData?.MFAUsed === 'No') severity = 'medium';
+    else return null;
+    entity = { kind: 'aws-account', name: str(d.recipientAccountId || ui.accountId, 40) || '(account)' };
+  }
+  return { id: hash(rule.id, evt.id, at), ruleId: rule.id, at, severity, entity, actor: actor || null,
+    summary: str(`${evt.name}${d.errorCode ? ` (${d.errorCode})` : ''} on ${entity.name} by ${actor || 'unknown'} in ${evt.region}`, 300),
+    evidence: Object.fromEntries([['Time', at], ['Event', evt.name], ['Event source', evt.source], ['Region', evt.region], ['Identity type', str(ui.type, 40)],
+      ['Identity', str(ui.arn, 300)], ['Access key id', str(evt.accessKeyId || ui.accessKeyId, 40)], ['Source IP', str(d.sourceIPAddress, 60)],
+      ['User agent', str(d.userAgent, 200)], ['Error', str(d.errorCode, 100)], ['MFA used', str(d.additionalEventData?.MFAUsed, 10)], ['CloudTrail event id', str(evt.id, 80)]].filter(([, v]) => v)) };
+}
+
+// One Admin Activity audit log entry (server/gcp.mjs readAuditLogs) -> a hit for the gcp rule that names its method.
+const RISKY_ROLES = /^roles\/(owner|editor|resourcemanager\.projectIamAdmin|iam\.securityAdmin|iam\.serviceAccountKeyAdmin|iam\.serviceAccountTokenCreator|iam\.serviceAccountUser|iam\.workloadIdentityUser|secretmanager\.admin|secretmanager\.secretAccessor)$/;
+export function hitFromAuditEntry(entry) {
+  const p = entry?.protoPayload || {};
+  const rule = RULES.find(r => r.source === 'gcp' && r.methods.includes(p.methodName));
+  const at = iso(entry?.timestamp);
+  if (!rule || !at || (p.status?.code && p.status.code !== 0)) return null;
+  const deltas = (p.serviceData?.policyDelta?.bindingDeltas || p.metadata?.datasetChange?.bindingDeltas || []).filter(b => b?.action === 'ADD');
+  let added = deltas;
+  if (rule.id === 'G2') {
+    const onSecret = /secretmanager/.test(p.methodName);
+    added = onSecret ? deltas : deltas.filter(b => RISKY_ROLES.test(String(b.role || '')));
+    if (!added.length && !(onSecret && !deltas.length)) return null;
+  }
+  const by = str(p.authenticationInfo?.principalEmail, 200);
+  const name = str(tail(p.resourceName) || entry.project, 300) || '(unknown)';
+  const kind = /serviceAccounts/.test(p.resourceName || '') ? 'service-account' : /secrets/.test(p.resourceName || '') ? 'secret' : /certificate|sslCertificates|Proxies/i.test(p.resourceName || '') ? 'certificate' : 'project';
+  const grants = added.map(b => `${b.member} ${b.role}`).join('; ');
+  return { id: hash(rule.id, entry.operation?.id || entry.insertId, at), ruleId: rule.id, at, entity: { kind, name }, actor: by || null,
+    summary: str(`${tail(p.methodName)} on ${name}${grants ? `: ${grants}` : ''}${by ? ` by ${by}` : ''}`, 300),
+    evidence: Object.fromEntries([['Time', at], ['Project', str(entry.project, 60)], ['Method', str(p.methodName, 200)], ['Service', str(p.serviceName, 100)],
+      ['Resource', str(p.resourceName, 400)], ['By', by], ['Caller IP', str(p.requestMetadata?.callerIp, 60)], ['Granted', str(grants, 600)],
+      ['Log entry id', str(entry.insertId, 100)]].filter(([, v]) => v)) };
+}
+
 // ---- the collector ----
 async function graphToken(fetchImpl, s) {
   const res = await fetchImpl(`https://login.microsoftonline.com/${encodeURIComponent(s.tenantId)}/oauth2/v2.0/token`, {
@@ -187,23 +317,30 @@ async function graphCall(fetchImpl, token, url, init = {}) {
   return body;
 }
 
-export async function collectDetections({ env = process.env, now = () => new Date(), fetchImpl = fetch, host = env.C360_HOST || 'c360-host' } = {}) {
+export async function collectDetections({ env = process.env, now = () => new Date(), fetchImpl = fetch, sleep, host = env.C360_HOST || 'c360-host' } = {}) {
   const ranAt = now().toISOString();
   const envelope = { schema: ENVELOPE_SCHEMA, collector: DETECTIONS_COLLECTOR, host, collectedAt: ranAt, certificates: [], keys: [], errors: [],
     detections: { runs: [], hits: [] } };
   const run = (rule, fields) => envelope.detections.runs.push({ ruleId: rule.id, ranAt, ...fields });
-  const cloud = RULES.filter(r => r.source !== 'inventory');
+  await microsoftRules({ env, now, fetchImpl, envelope, run });
+  await awsRules({ env, now, fetchImpl, sleep, envelope, run });
+  await gcpRules({ env, now, fetchImpl, envelope, run });
+  return envelope;
+}
+
+async function microsoftRules({ env, now, fetchImpl, envelope, run }) {
+  const cloud = RULES.filter(r => r.source === 'defender' || r.source === 'entra');
   const s = entraSettings(env);
-  if (s.mode === 'sample') { for (const r of cloud) run(r, { state: 'off', message: 'No tenant set (F360_TENANT_ID): only the inventory rules run.' }); return envelope; }
+  if (s.mode === 'sample') { for (const r of cloud) run(r, { state: 'off', message: 'No tenant set (F360_TENANT_ID): the Microsoft rules do not run.' }); return; }
   if (s.mode !== 'secret' && s.mode !== 'token') {
     envelope.errors.push(`Detections need the collector app's sign-in: ${s.problems.join('; ')}`);
     for (const r of cloud) run(r, { state: 'error', message: 'The collector app sign-in is incomplete (see Collectors).' });
-    return envelope;
+    return;
   }
   const scrub = m => (s.clientSecret ? String(m).split(s.clientSecret).join('***') : String(m));
   let token;
   try { token = s.mode === 'token' ? s.token : await graphToken(fetchImpl, s); }
-  catch (err) { envelope.errors.push(scrub(err.message)); for (const r of cloud) run(r, { state: 'error', message: 'Sign-in to Microsoft Graph failed (see Collectors).' }); return envelope; }
+  catch (err) { envelope.errors.push(scrub(err.message)); for (const r of cloud) run(r, { state: 'error', message: 'Sign-in to Microsoft Graph failed (see Collectors).' }); return; }
   const roles = tokenRoles(token);
   const need = src => `The collector app does not have the Graph permission ${PERMISSION[src]} yet. Grant it with ${GRANT_SCRIPT} -Apply on the Docker host.`;
   // Defender advanced hunting, one query per rule.
@@ -222,28 +359,60 @@ export async function collectDetections({ env = process.env, now = () => new Dat
   }
   // Entra audit log, last day, application and directory management only; the rules sort the entries.
   const entraRules = cloud.filter(r => r.source === 'entra');
-  if (s.mode === 'secret' && !roles.includes(PERMISSION.entra)) { for (const r of entraRules) run(r, { state: 'permission', message: need('entra') }); }
-  else {
-    try {
-      const since = new Date(now().getTime() - DAY).toISOString();
-      const filter = `activityDateTime ge ${since} and (category eq 'ApplicationManagement' or category eq 'DirectoryManagement')`;
-      let url = `${GRAPH}/auditLogs/directoryAudits?$filter=${encodeURIComponent(filter)}&$top=500`;
-      const entries = [];
-      for (let page = 0; url && page < 10; page++) {
-        const body = await graphCall(fetchImpl, token, url);
-        entries.push(...(Array.isArray(body.value) ? body.value : []));
-        const next = body['@odata.nextLink'];
-        url = typeof next === 'string' && next.startsWith(`${GRAPH}/auditLogs/`) ? next : null;
-      }
-      const hits = entries.map(hitFromAudit).filter(Boolean);
-      envelope.detections.hits.push(...hits);
-      for (const r of entraRules) run(r, { state: 'ok', rows: entries.length, hits: hits.filter(h => h.ruleId === r.id).length });
-    } catch (err) {
-      const msg = err.status === 403 ? need('entra') : scrub(err.message);
-      for (const r of entraRules) run(r, { state: err.status === 403 ? 'permission' : 'error', message: msg.slice(0, 500) });
+  if (s.mode === 'secret' && !roles.includes(PERMISSION.entra)) { for (const r of entraRules) run(r, { state: 'permission', message: need('entra') }); return; }
+  try {
+    const since = new Date(now().getTime() - DAY).toISOString();
+    const filter = `activityDateTime ge ${since} and (category eq 'ApplicationManagement' or category eq 'DirectoryManagement')`;
+    let url = `${GRAPH}/auditLogs/directoryAudits?$filter=${encodeURIComponent(filter)}&$top=500`;
+    const entries = [];
+    for (let page = 0; url && page < 10; page++) {
+      const body = await graphCall(fetchImpl, token, url);
+      entries.push(...(Array.isArray(body.value) ? body.value : []));
+      const next = body['@odata.nextLink'];
+      url = typeof next === 'string' && next.startsWith(`${GRAPH}/auditLogs/`) ? next : null;
     }
+    const hits = entries.map(hitFromAudit).filter(Boolean);
+    envelope.detections.hits.push(...hits);
+    for (const r of entraRules) run(r, { state: 'ok', rows: entries.length, hits: hits.filter(h => h.ruleId === r.id).length });
+  } catch (err) {
+    const msg = err.status === 403 ? need('entra') : scrub(err.message);
+    for (const r of entraRules) run(r, { state: err.status === 403 ? 'permission' : 'error', message: msg.slice(0, 500) });
   }
-  return envelope;
+}
+
+// AWS CloudTrail event history: one lookup per event name the rules use, last day.
+async function awsRules({ env, now, fetchImpl, sleep, envelope, run }) {
+  const rules = RULES.filter(r => r.source === 'aws');
+  const s = awsSettings(env);
+  if (s.mode === 'off') { for (const r of rules) run(r, { state: 'off', message: `AWS is not connected (no C360_AWS_REGIONS). Connect it with ${AWS_SETUP} -Apply on the Docker host.` }); return; }
+  if (s.mode !== 'key') { for (const r of rules) run(r, { state: 'error', message: `AWS sign-in is incomplete: ${s.problems.join('; ')}` }); return; }
+  const r = await lookupCloudTrail({ env, now, fetchImpl, ...(sleep ? { sleep } : {}), hours: 24,
+    regional: [...new Set(rules.filter(x => !x.global).flatMap(x => x.events))], global: [...new Set(rules.filter(x => x.global).flatMap(x => x.events))] });
+  if (r.errors.length) envelope.errors.push(...r.errors.map(e => `CloudTrail: ${e}`));
+  if (r.denied) { for (const x of rules) run(x, { state: 'permission', message: `The c360-collector IAM user cannot call ${PERMISSION.aws}. Run ${AWS_SETUP} -Apply on the Docker host.` }); return; }
+  const hits = r.events.map(hitFromCloudTrail).filter(Boolean);
+  envelope.detections.hits.push(...hits);
+  for (const x of rules) {
+    const rows = r.events.filter(e => x.events.includes(e.name)).length;
+    run(x, r.errors.length && !r.events.length ? { state: 'error', message: r.errors[0].slice(0, 500) } : { state: 'ok', rows, hits: hits.filter(h => h.ruleId === x.id).length });
+  }
+}
+
+// Google Cloud Admin Activity audit logs: one filtered read per project, last day.
+async function gcpRules({ env, now, fetchImpl, envelope, run }) {
+  const rules = RULES.filter(r => r.source === 'gcp');
+  const s = gcpSettings(env);
+  if (s.mode === 'off') { for (const r of rules) run(r, { state: 'off', message: `Google Cloud is not connected (no service account key). Connect it with ${GCP_SETUP} -Apply on the Docker host.` }); return; }
+  if (s.mode !== 'key') { for (const r of rules) run(r, { state: 'error', message: `Google Cloud sign-in is incomplete: ${s.problems.join('; ')}` }); return; }
+  const r = await readAuditLogs({ env, now, fetchImpl, hours: 24, methods: [...new Set(rules.flatMap(x => x.methods))] });
+  if (r.errors.length) envelope.errors.push(...r.errors.map(e => `Cloud Audit Logs: ${e}`));
+  if (r.denied && !r.entries.length) { for (const x of rules) run(x, { state: 'permission', message: `The c360 service account cannot read audit logs (${PERMISSION.gcp}). Run ${GCP_SETUP} -Apply on the Docker host.` }); return; }
+  const hits = r.entries.map(hitFromAuditEntry).filter(Boolean);
+  envelope.detections.hits.push(...hits);
+  for (const x of rules) {
+    const rows = r.entries.filter(e => x.methods.includes(e.protoPayload?.methodName)).length;
+    run(x, r.errors.length && !r.entries.length ? { state: 'error', message: r.errors[0].slice(0, 500) } : { state: 'ok', rows, hits: hits.filter(h => h.ruleId === x.id).length });
+  }
 }
 
 // ---- rules on c360's own inventory (run when the inventory is built) ----
@@ -379,7 +548,7 @@ export function detectionsView({ collected, store, now = new Date() }) {
   }).sort((a, b) => TACTIC_ORDER.indexOf(a.tactic) - TACTIC_ORDER.indexOf(b.tactic) || a.id.localeCompare(b.id));
   const open = alerts.filter(a => !a.suppressed && (a.status === 'New' || a.status === 'Investigating'));
   return {
-    generatedAt: now.toISOString(), collectedAt: collected?.collectedAt || null, collectedOn: collected?.host || null, grantScript: GRANT_SCRIPT,
+    generatedAt: now.toISOString(), collectedAt: collected?.collectedAt || null, collectedOn: collected?.host || null, grantScript: GRANT_SCRIPT, setup: SETUP,
     summary: { open: open.length, new: open.filter(a => a.status === 'New').length, highOrCritical: open.filter(a => a.severity === 'critical' || a.severity === 'high').length,
       rules: rules.length, running: rules.filter(r => r.run.state === 'ok').length, needPermission: rules.filter(r => r.run.state === 'permission').length,
       failing: rules.filter(r => r.run.state === 'error').length, techniques: coverage.length, techniquesRunning: coverage.filter(c => c.running).length,

@@ -272,3 +272,41 @@ Left navigation → **Tests**.
    listens beyond localhost.
 5. Expiry alerts into ServiceNow.
 6. Public export with a scrub gate (`tools/Export-C360Public.ps1`).
+
+## Commercial CAs: DigiCert and Sectigo
+
+Both collectors run in Node in the container with every collection, and both are **off** (no envelope, no row on the
+Collectors page) until their secret is in the host vault. They were built from the vendors' published API
+documentation and tested only against sample responses shaped like that documentation
+(`tests/fixtures/vendorca/`); the Collectors page labels each row "Not tested against a live account" until that
+changes. Read-only: GET requests only (plus Sectigo's OAuth token request). No ordering, reissue, renewal or
+revocation. Certificates are downloaded as PEM so they merge with every other sighting by SHA-256 and link to keys.
+Provider names are DigiCert and Sectigo; both are issuing providers (Issued, Expiry), not installation places.
+
+* **Collector `digicert`** (`server/digicert.mjs`). Docs: dev.digicert.com, CertCentral APIs > Services API.
+  * `GET {base}/order/certificate?filters[status]=issued|revoked&offset&limit=1000` (Orders > List orders;
+    `issued` includes expired orders; limit max 5000; `page.total`).
+  * `GET {base}/certificate/{certificate_id}/download/format/pem_nointermediate` (Certificates > Download certificate
+    by format; glossary "Certificate formats": end-entity certificate only, PEM).
+  * Fallback when a download fails: `GET {base}/order/certificate/{order_id}` (Orders > Order info) for the SHA-1
+    thumbprint, serial number and dates.
+  * Base URL `https://www.digicert.com/services/v2` (US) or `https://certcentral.digicert.eu/services/v2` (EU,
+    `C360_DIGICERT_REGION=eu`). Auth header `X-DC-DEVKEY` (Authentication). Rate limits 1000 requests per 3 minutes
+    and 100 per 5 seconds, HTTP 429 (Rate limits): the collector paces requests and waits once on a 429.
+  * Secret: vault secret `digicert-api-key` → Docker secret `digicert_api_key`. Use a key whose role can only view orders.
+* **Collector `sectigo`** (`server/sectigo.mjs`). Docs: scm.devx.sectigo.com.
+  * Sign-in, either OAuth 2.0 client credentials at
+    `https://auth.sso.sectigo.com/auth/realms/apiclients/protocol/openid-connect/token` with base
+    `https://admin.{instance}.sectigo.com` (`C360_SECTIGO_INSTANCE`, `C360_SECTIGO_CLIENT_ID`; Authentication,
+    Create access token, Base URL explanation), or header login `login`/`password`/`customerUri` with base
+    `https://cert-manager.com` (`C360_SECTIGO_LOGIN`, `C360_SECTIGO_CUSTOMER_URI`).
+  * `GET {base}/api/ssl/v3?filter=status%3DIssued|Revoked|Expired&page&size=200` (List SSL Certificates; filter syntax
+    from Filtering and sorting; status names from the v2 list's enum). Sectigo publishes no response schema and no
+    total count for this call: the collector takes each item's `sslId` and pages until a short page.
+  * `GET {base}/api/ssl/v2/collect/{sslId}?format=x509CO` (Collect SSL certificate; `x509CO` = certificate only, PEM).
+  * Rate limit per instance and IP per minute, HTTP 429 `{code: -53, description}` (Rate limiting): the collector
+    waits one minute once.
+  * Secret: vault secret `sectigo-secret` (the OAuth client secret or the API admin's password) → Docker secret
+    `sectigo_secret`. Use an SCM API admin limited to viewing certificates.
+* What to check on the first live run: the counts against the vendor console; that the Sectigo list items carry
+  `sslId`; that `x509CO` returns PEM text with `Accept: application/octet-stream`.

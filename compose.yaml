@@ -30,6 +30,22 @@ services:
       # Azure Key Vaults whose secret/key/certificate NAMES the keyvault collector lists (comma-separated; empty = off).
       # Same sign-in as the entra collector; the app needs "Key Vault Reader" (or a List-only access policy) on each vault.
       C360_KEYVAULTS: ${C360_KEYVAULTS:-}
+      # Commercial CAs (read-only inventory; off until the vault holds their secret). Built from the vendors' API docs,
+      # not yet tested against a live account. DigiCert CertCentral: API key in secret digicert_api_key; region us or eu.
+      C360_DIGICERT_REGION: ${C360_DIGICERT_REGION:-us}
+      # Sectigo Certificate Manager: OAuth (instance + client ID) or header login (login + customer URI); the client
+      # secret or password is in secret sectigo_secret.
+      C360_SECTIGO_INSTANCE: ${C360_SECTIGO_INSTANCE:-}
+      C360_SECTIGO_CLIENT_ID: ${C360_SECTIGO_CLIENT_ID:-}
+      C360_SECTIGO_LOGIN: ${C360_SECTIGO_LOGIN:-}
+      C360_SECTIGO_CUSTOMER_URI: ${C360_SECTIGO_CUSTOMER_URI:-}
+      # AWS and Google Cloud (awscloud, gcpcloud collectors + the A and G rules on Detections). Read-only. Set by
+      # tools/Connect-C360Aws.ps1 and tools/Connect-C360Gcp.ps1; the keys come in as the aws_collector and gcp_collector
+      # files below. Empty = off. The cloud inventories are re-read every C360_CLOUD_INVENTORY_MINUTES (default 360).
+      C360_AWS_REGIONS: ${C360_AWS_REGIONS:-}
+      C360_GCP_PROJECTS: ${C360_GCP_PROJECTS:-}
+      C360_GCP_LOCATIONS: ${C360_GCP_LOCATIONS:-global}
+      C360_CLOUD_INVENTORY_MINUTES: ${C360_CLOUD_INVENTORY_MINUTES:-360}
       # Sign-in (Entra ID with MFA) is required. tools/Register-C360SignIn.ps1 -Apply registers the app in your tenant
       # and writes these four lines into .env. None of them is a secret. Missing = c360 shows nothing (fail closed).
       C360_AUTH: ${C360_AUTH:-entra}
@@ -42,6 +58,10 @@ services:
     secrets:
       - luna_co_pin
       - f360_client_secret
+      - digicert_api_key
+      - sectigo_secret
+      - aws_collector
+      - gcp_collector
     volumes:
       - ./data/inbox:/data/inbox                                            # envelopes (container + host windows collector)
       - ./data/tests:/data/tests                                            # test requests for the host runner and its results
@@ -56,3 +76,11 @@ secrets:
     file: ${C360_LUNA_PIN_FILE:-./local/secrets/luna-co-pin}                # written by Initialize-C360Host.ps1, ACL: you only
   f360_client_secret:
     file: ${C360_F360_SECRET_FILE:-./local/secrets/f360-client-secret}      # Entra app client secret, written by Initialize-C360Host.ps1 (empty until set)
+  digicert_api_key:
+    file: ${C360_DIGICERT_HOST_SECRET_FILE:-./local/secrets/digicert-api-key}   # DigiCert CertCentral API key, written by Initialize-C360Host.ps1 (empty = collector off)
+  sectigo_secret:
+    file: ${C360_SECTIGO_HOST_SECRET_FILE:-./local/secrets/sectigo-secret}  # Sectigo SCM client secret or password, written by Initialize-C360Host.ps1 (empty = off)
+  aws_collector:
+    file: ${C360_AWS_SECRET_FILE:-./local/secrets/aws-c360-collector}        # AWS access key of IAM user c360-collector (JSON), written by Initialize-C360Host.ps1 (empty until set)
+  gcp_collector:
+    file: ${C360_GCP_SECRET_FILE:-./local/secrets/gcp-c360-collector}        # Google Cloud service account key (JSON), written by Initialize-C360Host.ps1 (empty until set)

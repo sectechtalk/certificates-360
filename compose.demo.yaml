@@ -5,10 +5,11 @@
 services:
   c360-demo:
     build: .
-    image: c360:local
-    container_name: c360-demo
+    # CI overrides these three so a test run never clashes with another c360 on the same Docker host.
+    image: ${C360_DEMO_IMAGE:-c360:local}
+    container_name: ${C360_DEMO_NAME:-c360-demo}
     ports:
-      - "127.0.0.1:3360:3360"
+      - "127.0.0.1:${C360_DEMO_PORT:-3360}:3360"
     environment:
       C360_DEMO: "1"
       C360_HOST: HOST01

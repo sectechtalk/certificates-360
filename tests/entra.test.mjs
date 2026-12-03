@@ -86,8 +86,8 @@ test('inventory: credentials upsert by id (newest envelope wins), sorted expired
 });
 
 test('scheduler runs entra in Node and passes only the other sources to PowerShell', async () => {
-  assert.deepEqual(splitSources('ct, entra,luna'), { entra: true, keyvault: false, detections: false, pwsh: 'ct,luna' });
-  assert.deepEqual(splitSources('entra,keyvault,ct'), { entra: true, keyvault: true, detections: false, pwsh: 'ct' });
+  assert.deepEqual(splitSources('ct, entra,luna'), { entra: true, keyvault: false, awscloud: false, gcpcloud: false, detections: false, digicert: false, sectigo: false, pwsh: 'ct,luna' });
+  assert.deepEqual(splitSources('entra,keyvault,ct'), { entra: true, keyvault: true, awscloud: false, gcpcloud: false, detections: false, digicert: false, sectigo: false, pwsh: 'ct' });
   let pwshSources = null;
   const s = createScheduler({ root: '/x', minutes: 0, sources: 'ct,entra', run: async (r, src) => { pwshSources = src; return { code: 0, output: 'ct ok' }; },
     runEntra: async () => 'entra: 3 credentials' });

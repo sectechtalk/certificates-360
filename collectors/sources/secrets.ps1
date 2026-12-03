@@ -72,6 +72,14 @@ function Add-SecretPath([string]$path, [string]$filter = '*', [bool]$recurse = $
 }
 Add-SecretPath (& $setting 'C360_LUNA_PIN_FILE' './local/secrets/luna-co-pin') -note 'c360 Docker secret file (Luna Crypto Officer password)' -copyOf @{ vault = $c360Vault; name = 'luna-co-pin' } -Quiet
 Add-SecretPath (& $setting 'C360_F360_SECRET_FILE' './local/secrets/f360-client-secret') -note 'c360 Docker secret file (Entra collector client secret)' -copyOf @{ vault = $c360Vault; name = 'f360-client-secret' } -Quiet
+# Commercial CA collector secrets: listed only once they hold a value (an empty file means that collector is off).
+foreach ($v in @(@{ s = 'C360_DIGICERT_HOST_SECRET_FILE'; d = './local/secrets/digicert-api-key'; n = 'digicert-api-key'; w = 'DigiCert CertCentral API key' },
+                 @{ s = 'C360_SECTIGO_HOST_SECRET_FILE'; d = './local/secrets/sectigo-secret'; n = 'sectigo-secret'; w = 'Sectigo Certificate Manager client secret or password' })) {
+    $p = & $resolve (& $setting $v.s $v.d)
+    if ($p -and (Test-Path -LiteralPath $p -PathType Leaf) -and (Get-Item -LiteralPath $p -Force).Length -gt 0) {
+        Add-SecretPath $p -note "c360 Docker secret file ($($v.w))" -copyOf @{ vault = $c360Vault; name = $v.n } -Quiet
+    }
+}
 $luna = & $setting 'C360_LUNA_CLIENT_DIR' $null
 if ($luna) { foreach ($n in 'Chrystoki.conf', 'crystoki.ini') { Add-SecretPath $luna -filter $n -recurse $false -note 'Thales DPoD client configuration (holds the service client secret)' -Quiet } }
 $acme = & $setting 'C360_POSH_ACME_DIR' $null

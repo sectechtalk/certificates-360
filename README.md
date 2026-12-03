@@ -1,11 +1,14 @@
 # c360 - Certificates 360
 
 Certificates 360 is one inventory of **certificates, keys and secrets** across every place they live: AD CS, EJBCA,
-OpenBao (Vault), Azure Key Vault, Kubernetes, public Certificate Transparency logs (Let's Encrypt and other public CAs),
-a Thales Luna Cloud HSM, TLS endpoints on your networks, and Windows certificate stores including TPM-backed keys. It
-answers four questions in one place: what was issued, where is it installed, where is its private key, and what needs
-attention today. It also tests revocation and chains live, tracks revocation tickets, and runs closed-loop renewals in
-which the new private key never leaves the target computer's TPM. It is for PKI engineers and operators who own
+OpenBao (Vault), commercial CAs (DigiCert CertCentral, Sectigo Certificate Manager), Azure Key Vault and Microsoft
+Entra, AWS (ACM, Secrets Manager, KMS), Google Cloud (Certificate Manager, Secret Manager), Kubernetes, public
+Certificate Transparency logs (Let's Encrypt and other public CAs), a Thales Luna Cloud HSM, TLS endpoints on your
+networks, and Windows certificate stores including TPM-backed keys. It answers four questions in one place: what was
+issued, where is it installed, where is its private key, and what needs attention today. It also audits AD CS for
+known attack paths (with SOC 2 evidence), hunts for certificate, key and credential abuse in Microsoft Defender, Entra,
+AWS CloudTrail and Google Cloud audit logs (mapped to MITRE ATT&CK), tests revocation and chains live, tracks
+revocation tickets, and runs closed-loop renewals in which the new private key never leaves the target computer's TPM. It is for PKI engineers and operators who own
 certificate lifecycle, including someone who has just been told "you own certificate management".
 
 ![c360 New hire page (local render with fictional Contoso data)](docs/images/c360-newhire.png)
@@ -28,6 +31,11 @@ exists, written for someone who has just been handed certificate management. Eve
 button that waits on the server shows a spinner and its own wording ("Refreshing…"), cannot be pressed twice, and
 puts any error next to itself, and the status line at the top names what is running.
 
+**Favorites and hiding the menu:** press **Add to favorites** (the star next to the page title) to keep a page in the
+**Favorites** list at the top of the left menu; press it again to remove it. **Hide menu** in the top bar hides the left
+menu and shows your favorites as a row of links under the top bar; **Show menu** brings it back. Both are remembered in
+that browser (`public/favorites.js`).
+
 ### New hire (start page)
 - What needs you today (expiring certificates, open revocation requests, BAD grades, shadow certificates, failing
   collectors, renewals waiting on you), each with a button to the page that shows the detail.
@@ -41,22 +49,26 @@ puts any error next to itself, and the status line at the top names what is runn
   in software or exportable, one certificate on several machines, lifetime, and **47-day readiness** (CA/Browser Forum
   ballot SC-081: public TLS certificates drop to 200, then 100, then 47 days, so every public certificate renewed by
   hand is flagged). Also counts RSA and ECC keys as the post-quantum migration list.
-- **Issued**: every certificate a provider issued, from the CA's own records (AD CS, EJBCA, OpenBao, AWS Private CA)
-  or from CT logs for public CAs: status, issuer, expiry, where the key lives (HSM, TPM, smart card, software) and how
+- **Issued**: every certificate a provider issued, from the CA's own records (AD CS, EJBCA, OpenBao, AWS Private CA,
+  DigiCert CertCentral, Sectigo Certificate Manager) or from CT logs for public CAs: status, issuer, expiry, where the key lives (HSM, TPM, smart card, software) and how
   many places it is installed.
 - **HSM**: one row per Luna key pair with its HSM attributes (extractable, sensitive, local), every certificate made
   from that key, and whether the certificate is also stored on the partition.
 - **Allocations**: every place a certificate is installed or stored (computer, store, file, HSM partition, Kubernetes
-  secret, TLS endpoint). A certificate in two or more places is flagged **shared**: one compromise or one expiry hits
+  secret, TLS endpoint, AWS ACM, Google Cloud load balancer or Certificate Manager). A certificate in two or more places is flagged **shared**: one compromise or one expiry hits
   all of them.
 - **Discovery**: shadow certificates (live public certificates for your domains in the CT logs that no collector can
   account for, or from a CA you don't use) and a TLS sweep of the networks and ports you configure (handshake only).
 - **Secrets**: every secret c360 can see, with where it lives, when it expires or last changed, and how to rotate it:
-  SecretManagement vaults and secret files on the Docker host, Azure Key Vault, and Entra app registration credentials.
+  SecretManagement vaults and secret files on the Docker host, Azure Key Vault, Entra app registration credentials,
+  AWS Secrets Manager and Google Cloud Secret Manager.
   Names, locations and dates only: no secret value is ever read, sent or shown.
 - **Collectors**: each data source, grouped, with when it last ran, on which computer, what it returned, and errors in
   plain words (for example a Key Vault that does not exist yet, or a ServiceNow instance that is still waking up and
-  is retried before it counts as a failure). The page ends with a guide to adding a new collector.
+  is retried before it counts as a failure). **Run collectors now** starts a collection immediately instead of waiting
+  for the hourly schedule. Collectors built from a vendor's documentation but not yet run against a live account
+  (DigiCert, Sectigo) carry the label "Not tested against a live account". The page ends with a guide to adding a new
+  collector.
 - Every grid has spreadsheet-style column menus (sort, text search, checkbox filters). Windows device certificates
   (Entra device registration, Intune MDM) renew themselves and are hidden by default.
 
@@ -80,6 +92,11 @@ puts any error next to itself, and the status line at the top names what is runn
 - **AD CS targets**: the CAs the audit reads (`data/tests/adcs-targets.json`). Add a CA from the page (VM name, vault
   secret name, owner); the scheduled task "c360 AD CS audit" runs every 15 minutes and audits each target once a day,
   or within 15 minutes of being added or of Run now. Passwords stay in the vault on the Docker host.
+- **Risk trend**: one risk register across AD CS findings, certificate posture, certificate expiry and Detections
+  alerts; open risk per day by area (AD CS history back-filled from the tracker), a weighted risk score and its 30-day
+  change, items opened and closed per week, time to closure against fix-by targets (critical 7, high 30, medium 90,
+  low 180 days), the age of open items, a printable SOC 2 report (`/api/risk/report.html`) and a hashed evidence pack
+  (`/api/risk/evidence-pack.zip`). Read-only; state in `data/tests/risk-trend.json`.
 
 ### Detect and respond
 - **Detections**: hunting rules for certificate, private key and app credential abuse, each mapped to MITRE ATT&CK:
@@ -94,6 +111,11 @@ puts any error next to itself, and the status line at the top names what is runn
   it ends on its own). A MITRE ATT&CK coverage grid shows which techniques are watched. One-time setup:
   `tools/Grant-C360DetectionsAccess.ps1 -Apply` gives the collector app the read-only Graph permissions
   `ThreatHunting.Read.All` and `AuditLog.Read.All`; until then only the inventory rules run.
+  Cloud rules: AWS (A1 secret value read by a person, A2 new IAM access key or signing certificate, A3 KMS key
+  scheduled for deletion or disabled or secret deleted, A4 ACM private key exported, A5 root sign-in or console
+  sign-in without MFA) from CloudTrail event history, and Google Cloud (G1 service account key created, G2 powerful
+  role or secret access granted, G3 secret deleted or version destroyed, G4 load balancer certificate added or
+  swapped) from Admin Activity audit logs. They run once AWS or Google Cloud is connected (see below).
 
 ### Changes
 - **Renewals**: closed-loop renewal of a certificate c360 already knows. Stages: waiting for the CSR, waiting for you
@@ -154,7 +176,7 @@ puts any error next to itself, and the status line at the top names what is runn
   package (`vendor/`, MIT). Certificate, CRL and OCSP parsing use Node's crypto plus a small DER reader
   (`server/pkix.mjs`).
 - **One container** (Debian, PowerShell 7, Posh-ACME, Thales Luna Linux client) runs the dashboard and, hourly, the
-  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra`, `keyvault` and `detections`.
+  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra`, `keyvault`, `detections`, `digicert` and `sectigo`.
 - **Windows host**: scheduled tasks, because a Linux container can't see Windows stores or the host's vault.
   `c360 windows collector` (hourly) runs `windows` (certificate stores and TPM keys), `servicenow` (revocation
   requests) and `secrets` (vault and secret-file names). `c360 host tests` (every minute) answers Windows test
@@ -179,7 +201,11 @@ puts any error next to itself, and the status line at the top names what is runn
 | `keyvault` | Azure Key Vault secret, key and certificate names and dates (Key Vault Reader) | no |
 | `secrets` | SecretManagement vault entries and secret files on the host (names and dates, never values) | no |
 | `servicenow` | "Certificate Revocation" requests (one read-only GET) | no |
-| `detections` | Defender advanced hunting (KQL) and the Entra audit log for certificate, key and app credential abuse (read-only Graph) | no |
+| `awscloud` | AWS ACM certificates, Secrets Manager secret names, customer-managed KMS keys (read-only IAM user) | no |
+| `gcpcloud` | Google Cloud Certificate Manager and load balancer certificates, Secret Manager secret names (viewer roles) | no |
+| `digicert` | DigiCert CertCentral: certificates on issued and revoked orders (Services API, GET only; off until the vault holds `digicert-api-key`). Built from DigiCert's API docs, **not yet tested against a live account** | no |
+| `sectigo` | Sectigo Certificate Manager: issued, revoked and expired SSL certificates (SCM REST API, GET only; off until the vault holds `sectigo-secret`). Built from Sectigo's API docs, **not yet tested against a live account** | no |
+| `detections` | Defender advanced hunting (KQL), the Entra audit log, AWS CloudTrail and Google Cloud audit logs for certificate, key and credential abuse (read-only) | no |
 
 ## Security model
 - **Read-only collectors.** Collectors never create keys, import objects, restart services or change a CA.
@@ -377,6 +403,45 @@ pairs, comma separated; the secret in the same vault is a PSCredential, or a pas
 CA writes its own `adcsaudit-<COMPUTER>-<VM>.json`, the daily task audits them all, and the page shows every forest
 side by side (Forest column, per-forest audit time, one SOC 2 evidence file covering all of them).
 
+### AWS and Google Cloud (read-only, $0)
+On the Docker host, in PowerShell 7, from the c360 folder. Each script signs you in once in the browser, creates one
+read-only identity, puts its key straight into the SecretManagement vault (never shown), restarts c360 and checks the
+first read:
+```powershell
+pwsh -File .\tools\Connect-C360Aws.ps1 -Apply    # IAM user c360-collector, inline policy c360-read-only, regions us-east-1,us-west-2 (-Regions to change)
+pwsh -File .\tools\Connect-C360Gcp.ps1 -Apply    # service account c360-collector with viewer roles on all your active projects (-Projects to limit)
+pwsh -File .\tools\Connect-C360Aws.ps1 -Check    # PASS/FAIL lines; the same -Check for Connect-C360Gcp.ps1
+```
+- **AWS** (`awscloud`): ACM certificates (public certificate and chain through `acm:GetCertificate`; the private key
+  is never read and `acm:ExportCertificate` is denied), Secrets Manager secret names and dates (`ListSecrets` only;
+  `GetSecretValue` is denied), customer-managed KMS keys with their rotation state, and CloudTrail event history for
+  rules A1-A5. Requests are signed with Signature Version 4 in `server/aws.mjs` (no AWS SDK).
+- **Google Cloud** (`gcpcloud`): Certificate Manager and load balancer SSL certificates, Secret Manager secret names
+  and dates (the viewer role cannot read a value), and Admin Activity audit logs for rules G1-G4. Each call names the
+  project it reads, so no billing account is needed anywhere.
+- **Cost**: ACM, CloudTrail event history, Certificate Manager, Secret Manager listing and Cloud Logging reads are
+  free; KMS calls stay inside the KMS free tier. Secrets Manager bills list calls at $0.05 per 10,000; c360 re-reads
+  the cloud inventories every `C360_CLOUD_INVENTORY_MINUTES` (default 360), about 120 calls a month per region.
+- Rotate a key with `-NewKey` (the Secrets page shows that command next to `aws-c360-collector` and
+  `gcp-c360-collector`).
+
+### DigiCert and Sectigo (read-only, off until you add a key)
+Both collectors read your commercial CA account and put its certificates on Issued, Expiry and Posture under the
+provider name DigiCert or Sectigo. They only send GET requests (Sectigo also requests an OAuth token): nothing is
+ordered, renewed, reissued or revoked. Each certificate is downloaded as PEM, so it merges with every other place c360
+sees it and links to its key. They were built from the vendors' published API documentation and tested against sample
+responses shaped like it, **not yet against a live account**; the Collectors page says so. Each stays off (no row, no
+calls) until its secret is in the SecretManagement vault on the Docker host:
+- **DigiCert CertCentral** (`digicert`): vault secret `digicert-api-key` (an API key whose role can only view orders);
+  `C360_DIGICERT_REGION=us` or `eu` in `.env`. Lists issued and revoked orders and downloads each end-entity
+  certificate (`pem_nointermediate`).
+- **Sectigo Certificate Manager** (`sectigo`): vault secret `sectigo-secret`, plus either `C360_SECTIGO_INSTANCE` and
+  `C360_SECTIGO_CLIENT_ID` (OAuth, preferred) or `C360_SECTIGO_LOGIN` and `C360_SECTIGO_CUSTOMER_URI` (header login)
+  in `.env`. Lists issued, revoked and expired SSL certificates and downloads each one (`x509CO`).
+
+After adding the secret, run `scripts\Initialize-C360Host.ps1 -Apply` (it writes the Docker secret file) and restart
+the container. Which API page each call comes from is listed in [docs/DESIGN.md](docs/DESIGN.md).
+
 ### Test
 ```powershell
 npm ci; npm test; npm run check
@@ -385,13 +450,18 @@ CI runs the same on every pull request, plus a parse of every PowerShell script,
 (`tools/Export-C360Public.ps1` dry run), a demo container smoke test, a dependency audit and a secret scan.
 Unit tests cover certificate parsing, key linking, merging, posture grades, CRL and OCSP parsing against a generated
 test PKI (`tests/fixtures/pki/make-pki-fixtures.sh`, no private keys kept), renewals and agent trust, revocation
-matching, secrets, the AD CS audit rules and evidence hash, the troubleshooting map, the test API, sign-in (token checks, MFA, group, fail closed), https certificate reload,
+matching, secrets, the AD CS audit rules and evidence hash, the detection rules, the AWS, Google Cloud, DigiCert and
+Sectigo collectors against recorded-shape API responses, the troubleshooting map, the test API, sign-in (token checks, MFA, group, fail closed), https certificate reload,
 the read-only public demo, the page guides, and that every button uses the busy feedback (`tests/busy.test.mjs`).
 
 ## Status and roadmap
 - Live: New hire, Expiry, Posture, Issued, HSM, Allocations, Discovery (CT shadow certificates and TLS sweep), Secrets,
   Collectors, Renewals (agent, Defender Live Response, manual), Revocations (read-only ServiceNow), Certificate and
-  Issuer tests, Troubleshooting, AD CS hardening (ESC paths, KB5005413, SOC 2 evidence), Windows host runner, "About this page" guides, busy feedback on every button.
+  Issuer tests, Troubleshooting, AD CS hardening (ESC paths, KB5005413, SOC 2 evidence), issued certificates review,
+  CA hierarchy and health, findings tracker and SOC 2 report, AD CS targets, Detections (Defender, Entra, CloudTrail,
+  Google Cloud audit logs, MITRE ATT&CK), AWS and Google Cloud collectors, Run collectors now, Windows host runner,
+  "About this page" guides, busy feedback on every button.
+- Built, not yet tested against a live account: DigiCert CertCentral and Sectigo Certificate Manager collectors.
 - Live: Entra ID sign-in with MFA (on by default, fail closed); https on the LAN with a Let's Encrypt certificate that
   renews and reloads by itself; Let's Encrypt from the container; Let's Encrypt for public Azure Container Apps with
   automatic renewal.

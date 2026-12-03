@@ -114,7 +114,7 @@
     },
 
     secrets: {
-      what: 'Every secret c360 can see, by name and location, never by value: secrets in the vaults on each computer, secret files, cloud key vault entries, and app credentials (client secrets, app certificates, SAML signing certificates). Columns: status, expiry, type, where it lives, which computer or tenant, name, when it last changed, and how to rotate it.',
+      what: 'Every secret c360 can see, by name and location, never by value: secrets in the vaults on each computer, secret files, cloud key vault entries (Azure Key Vault, AWS Secrets Manager and KMS, Google Secret Manager), and app credentials (client secrets, app certificates, SAML signing certificates). Columns: status, expiry, type, where it lives, which computer or tenant, name, when it last changed, and how to rotate it.',
       use: [
         'Sort by Status and deal with Expired, then Expiring.',
         'For secrets with no expiry date, use "Last changed": anything not changed in a year or more is stale and goes on your rotation list.',
@@ -189,13 +189,29 @@
       why: 'Finding problems is half of an audit; the other half is showing each one had an owner, a fix and a verified close. The tracker gives you that trail without a separate spreadsheet, and the trend shows the PKI getting safer over time.'
     },
 
+    risk: {
+      what: 'One risk register for everything c360 finds: AD CS findings from the tracker, certificate posture problems (weak keys, SHA-1, keys in software, shared certificates, shadow certificates, long lifetimes), certificates that are expired or about to expire, and Detections alerts. The chart shows open items per day by area, the bars show items opened and closed each week, and the tables measure time to closure against a fix-by target per severity. The report and the evidence pack (each file with a SHA-256 hash) are the audit record of that trend.',
+      use: [
+        'Start with the tiles: the risk score and how it moved over 30 days, then the items past their fix-by date. Those are what an auditor asks about first.',
+        'Read "By area" to see where the risk sits, and press an area to open the page where its items are worked: Findings and audit report, Posture, Expiry or Detections.',
+        'Owners, status and notes are set where each item lives; this page only reads. Nothing is closed by hand: an item closes when a newer audit or the inventory no longer shows it, and reopens if it comes back.',
+        'Before an audit, open the risk trend report and download the evidence pack; SHA256SUMS lets the auditor check nothing was changed after export.'
+      ],
+      examples: [
+        'Risk score 64, down from 112 thirty days ago: the AD CS line dropped after the ESC1 template fix and two expired certificates were renewed. The report shows both closes with their dates.',
+        'High, "Expires in 5 days" on www.contoso.example, first seen 26 days ago, fix by 30 days: still on time. If it is not renewed by then it turns overdue and appears under "Past the fix-by date" in the report.'
+      ],
+      why: 'Finding problems once is easy; showing that risk goes down over time, that each item was closed within an agreed time and that the closes are verified is what SOC 2 monitoring (CC4.1, CC4.2) asks for. This page gives that trend and its evidence without a separate spreadsheet.'
+    },
+
     detections: {
-      what: 'Alerts from hunting rules that look for certificate, private key and app credential abuse: private keys exported to files, certificate theft tools such as Mimikatz or Certipy, rogue root certificates, certutil used as a downloader, new secrets on Entra apps, federation changes, and public certificates for your domains that nobody accounts for. Each rule is mapped to MITRE ATT&CK. The rules run read-only against Microsoft Defender advanced hunting (KQL), the Entra audit log and c360\'s own inventory, and look back one day on every collection.',
+      what: 'Alerts from hunting rules that look for certificate, private key and app credential abuse: private keys exported to files, certificate theft tools such as Mimikatz or Certipy, rogue root certificates, certutil used as a downloader, new secrets on Entra apps, federation changes, AWS secrets read by a person, new AWS access keys or Google service account keys, KMS keys scheduled for deletion, ACM private keys exported, root sign-ins, powerful Google Cloud roles granted, load balancer certificates swapped, and public certificates for your domains that nobody accounts for. Each rule is mapped to MITRE ATT&CK. The rules run read-only against Microsoft Defender advanced hunting (KQL), the Entra audit log, AWS CloudTrail event history, Google Cloud Admin Activity audit logs and c360\'s own inventory, and look back one day on every collection.',
       use: [
         'Start with the tiles: open alerts, high or critical first. Open an alert to read what happened, the evidence (device, account, command line, file, registry key), why it matters, likely false positives and what to do.',
         'Set the status as you work: Investigating while you look, then Resolved (a real event you dealt with) or False positive. Both need a note saying what you checked, so the next person can follow your reasoning.',
         'Tune a noisy rule with Suppress similar: it hides alerts from that rule on that one device, app or certificate for the days you choose, and keeps your reason and name. Remove a suppression when the reason no longer holds.',
         'Check the Rules table: "Needs permission" means the collector app is missing a read-only Graph permission; the page shows the one command that grants it. Open a rule to copy its KQL into Defender and run it yourself.',
+        'The AWS (A) and Google Cloud (G) rules show "Not running" until that cloud is connected; the page shows the one setup command for each.',
         'The MITRE ATT&CK coverage shows which techniques are watched right now and which are not.'
       ],
       examples: [
@@ -228,11 +244,13 @@
         '"Late" means the collector has not reported for over a day: its schedule stopped or the computer that runs it is off. "Problem" means it ran but could not read everything; the Problems column says why.',
         'A late collector\'s last result stays in c360, but anything that changed since then is missing. A collector with a problem may have reported only part of its source, or nothing: its certificates can drop out of every other page until the next good run. Fix both before you trust other counts.',
         '"Computer (ran on)" is the computer that ran the collector, not where the certificates live. The same collector run on several computers (for example the Windows certificate store collector) gives one row per computer.',
+        'DigiCert (CertCentral) and Sectigo (Certificate Manager) appear here only once their API secret is in the vault (digicert-api-key, sectigo-secret); until then they are off and send nothing. Both were built from the vendors\' published API documentation and carry the label "Not tested against a live account" until someone confirms their counts against the vendor\'s console.',
         'Planning to connect something new? Read "Adding a new collector" at the bottom of this page.'
       ],
       examples: [
         'Windows on HOST01 and Windows on WEB01: the Windows collector runs on each computer and reports that computer\'s own certificate stores and keys.',
         'Certificate Transparency, collected 30 hours ago: Late. The container\'s hourly schedule stopped; restart collection, then press Refresh and check the time updates.',
+        'DigiCert (CertCentral), Problems: "HTTP 401 ... API key refused": the key in the vault was revoked or mistyped. Create a new key in CertCentral with a role that can only view orders, store it as digicert-api-key, and re-run the host setup.',
         'Thales Luna, Problems: "login failed": the collector could not sign in to the HSM, so its keys are missing from the HSM page. Fix the stored credential and do not retry with guessed passwords: HSM roles lock after a few wrong logins.'
       ],
       why: 'c360 only knows what its collectors read. This page is how you know the inventory is complete, and where each part of it comes from.'

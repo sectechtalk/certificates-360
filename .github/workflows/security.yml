@@ -1,5 +1,5 @@
 # Security gate (360 standard, 2026-11-15). Runs on every PR, on main, and weekly so new advisories surface.
-# $0: GitHub-hosted runners and free tools only. Actions are pinned to commit SHAs; Dependabot keeps them current.
+# $0: free tools only. Actions are pinned to commit SHAs; Dependabot keeps them current.
 name: security
 on:
   pull_request:

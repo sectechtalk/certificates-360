@@ -34,6 +34,7 @@ async function load() {
   try { state.agents = (await (await fetch('/api/agents')).json()).agents || []; } catch { state.agents = []; }
   await loadAdcsExtras();
   await loadDetections();
+  await loadRisk();
   try { state.collect = await (await fetch('/api/collect')).json(); } catch { state.collect = null; }
   $('generated').textContent = `Built ${new Date(state.inv.generatedAt).toLocaleString()}`;
   const providers = Object.keys(state.inv.summary.byProvider || {}).sort();
@@ -506,7 +507,8 @@ function renderRenewals() {
     renderAgents());
 }
 // ---- Secrets: every secret c360 can see, by name and location, with how to rotate it (never a value) ----
-// Sources: secrets (host vaults + secret files), keyvault (Azure Key Vault names), entra (Entra app credentials).
+// Sources: secrets (host vaults + secret files), keyvault (Azure Key Vault names), entra (Entra app credentials),
+// awscloud (AWS Secrets Manager + KMS names), gcpcloud (Google Secret Manager names).
 const SECRET_STATUS = { expired: ['Expired', 's-Expired'], expiring: ['Expiring', 's-Expiring'], ok: ['Valid', 's-Valid'], unknown: ['No expiry date', ''] };
 const secretBadge = r => badge(SECRET_STATUS[r.status][0], SECRET_STATUS[r.status][1]);
 const ageText = r => (r.ageDays === null || r.ageDays === undefined ? 'not recorded' : `${day(r.updatedAt || r.createdAt)} (${r.ageDays} days ago)`);
@@ -522,15 +524,16 @@ function secretsTiles() {
     t(s.stale, 'Not changed in a year or more', s.stale ? 'warn' : ''),
     t((k['vault-secret'] || 0) + (k['secret-file'] || 0), 'On computers (vaults, files)'),
     t((k['keyvault-secret'] || 0) + (k['keyvault-key'] || 0) + (k['keyvault-certificate'] || 0), 'In Azure Key Vault'),
-    t((k['app-client-secret'] || 0) + (k['app-certificate'] || 0) + (k['saml-signing-certificate'] || 0), 'Entra app credentials'));
+    t((k['app-client-secret'] || 0) + (k['app-certificate'] || 0) + (k['saml-signing-certificate'] || 0), 'Entra app credentials'),
+    t((k['aws-secret'] || 0) + (k['aws-kms-key'] || 0) + (k['gcp-secret'] || 0), 'In AWS and Google Cloud'));
 }
 function renderSecrets() {
-  const runs = ['secrets', 'keyvault', 'entra'].map(id => state.inv.collectors.filter(c => c.collector === id)).flat();
+  const runs = ['secrets', 'keyvault', 'entra', 'awscloud', 'gcpcloud'].map(id => state.inv.collectors.filter(c => c.collector === id)).flat();
   const entra = runs.find(c => c.collector === 'entra');
   const rows = (state.inv.secrets || []).filter(r => matches([r.name, r.kindLabel, r.where, r.scope, r.location, r.app?.appId, r.thumbprint].join(' ')));
   const seen = id => { const c = runs.filter(r => r.collector === id); return c.length ? c.map(r => `${r.host} ${new Date(r.collectedAt).toLocaleString()}`).join(', ') : 'not run yet'; };
   return el('div', {},
-    el('p', { class: 'small pad' }, `Last read: vaults and secret files on computers ${seen('secrets')}; Azure Key Vault ${seen('keyvault')}; Entra apps ${seen('entra')}. Names, locations and dates only: no secret value is ever read, sent or shown.`),
+    el('p', { class: 'small pad' }, `Last read: vaults and secret files on computers ${seen('secrets')}; Azure Key Vault ${seen('keyvault')}; Entra apps ${seen('entra')}; AWS ${seen('awscloud')}; Google Cloud ${seen('gcpcloud')}. Names, locations and dates only: no secret value is ever read, sent or shown.`),
     entra?.sample ? el('p', { class: 'small pad s-Expiring' }, 'The Entra rows are SAMPLE DATA from a fictional tenant (F360_TENANT_ID is not set).') : null,
     ...runs.filter(c => c.errors.length).map(c => el('div', { class: 'empty s-Expired' }, `${c.collector} on ${c.host}: ${c.errors.join(' | ')}`)),
     grid('secrets', rows, [
@@ -851,12 +854,113 @@ function showTracked(i) {
     el('div', { class: 'row' }, note), el('div', {}, save))]);
 }
 
+// ---- Risk trend: one register for every risk c360 finds (AD CS, certificate posture, certificate expiry, detections),
+// open risk per day, time to closure against fix-by targets, and a hashed SOC 2 report and evidence pack. Read-only.
+const RISK_AREAS = [['AD CS', 'area-adcs'], ['Certificate posture', 'area-posture'], ['Certificate expiry', 'area-expiry'], ['Detections', 'area-detections']];
+const RISK_CLASS = { Open: 'g-bad', 'In progress': 'g-warn', 'Risk accepted': 'g-info', Fixed: 'g-ok', 'False positive': '' };
+const RISK_ORDER = { Open: 0, 'In progress': 1, 'Risk accepted': 2, Fixed: 3, 'False positive': 4 };
+const RISK_PAGE = { 'AD CS': 'adcsfindings', 'Certificate posture': 'posture', 'Certificate expiry': 'expiry', Detections: 'detections' };
+async function loadRisk() {
+  try { const r = await fetch('/api/risk/trend'); state.risk = r.ok ? await r.json() : null; } catch { state.risk = null; }
+}
+function riskTiles() {
+  const s = state.risk?.summary;
+  if (!s) { $('tiles').replaceChildren(tile('none', 'Risk trend loaded')); return; }
+  const delta = s.scoreThen === null ? '' : s.score < s.scoreThen ? `, down from ${s.scoreThen}` : s.score > s.scoreThen ? `, up from ${s.scoreThen}` : ', unchanged';
+  $('tiles').replaceChildren(tile(s.open, 'Open risk items', s.open ? 'warn' : 'ok'), tile(s.critical + s.high, 'Open critical or high', s.critical + s.high ? 'bad' : 'ok'),
+    tile(s.score, `Risk score${delta}${s.scoreThenDate ? ` (${s.scoreThenDate})` : ''}`, s.scoreThen !== null && s.score < s.scoreThen ? 'ok' : ''),
+    tile(s.overdue, 'Past the fix-by date', s.overdue ? 'bad' : 'ok'), tile(s.fixed30, 'Fixed in 30 days (verified)', s.fixed30 ? 'ok' : ''),
+    tile(s.onTime90 === null ? '–' : `${s.onTime90}%`, 'Fixed on time (90 days)'), tile(s.medianDaysToFix ?? '–', 'Median days to fix'));
+}
+function riskChart(trend) {
+  const pts = (trend || []).slice(-180);
+  if (!pts.length) return el('p', { class: 'small' }, 'No trend yet: one point is added each day.');
+  const W = 720, H = 210, L = 34, R = 10, T = 22, B = 24;
+  const max = Math.max(1, ...pts.map(p => p.open));
+  const x = i => L + (pts.length === 1 ? (W - L - R) / 2 : (i * (W - L - R)) / (pts.length - 1));
+  const y = v => H - B - (v * (H - T - B)) / max;
+  const total = a => (a ? ['critical', 'high', 'medium', 'low'].reduce((n, s) => n + (a[s] || 0), 0) : null);
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, class: 'trend', role: 'img', 'aria-label': `Open risk items per day by area, last ${pts.length} day(s); ${pts[pts.length - 1].open} open on ${pts[pts.length - 1].date}` });
+  for (const v of [0, Math.round(max / 2), max]) svg.append(svgEl('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), class: 'grid-line' }), svgEl('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end', class: 'axis' }, String(v)));
+  [...RISK_AREAS.map(([a, cls]) => [a, cls, p => total(p.areas[a])]), ['all open', 'sev-open', p => p.open]].forEach(([label, cls, val], i) => {
+    const points = pts.map((p, j) => (val(p) === null ? null : `${x(j).toFixed(1)},${y(val(p)).toFixed(1)}`)).filter(Boolean);
+    if (points.length) svg.append(svgEl('polyline', { class: `line ${cls}`, points: points.join(' ') }));
+    const v = val(pts[pts.length - 1]);   // a dot on the latest day, so a single day still shows
+    if (v !== null) svg.append(svgEl('circle', { cx: x(pts.length - 1).toFixed(1), cy: y(v).toFixed(1), r: 3.5, class: `dot ${cls}` }));
+    svg.append(svgEl('text', { x: L + i * 128, y: 12, class: `legend ${cls}` }, `■ ${label}`));
+  });
+  svg.append(svgEl('text', { x: L, y: H - 6, class: 'axis' }, pts[0].date), svgEl('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'axis' }, pts[pts.length - 1].date));
+  return svg;
+}
+function flowChart(flow) {
+  const W = 720, H = 170, L = 34, R = 10, T = 22, B = 24;
+  const max = Math.max(1, ...flow.flatMap(w => [w.opened, w.closed]));
+  const slot = (W - L - R) / flow.length, bw = Math.max(4, slot / 2 - 4);
+  const y = v => H - B - (v * (H - T - B)) / max;
+  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}`, class: 'trend', role: 'img', 'aria-label': `Risk items opened and closed per week, last ${flow.length} weeks` });
+  for (const v of [0, max]) svg.append(svgEl('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), class: 'grid-line' }), svgEl('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end', class: 'axis' }, String(v)));
+  flow.forEach((w, i) => {
+    const x0 = L + i * slot + 2;
+    svg.append(svgEl('rect', { x: x0, y: y(w.opened), width: bw, height: Math.max(0, H - B - y(w.opened)), class: 'bar bar-opened' }, undefined),
+      svgEl('rect', { x: x0 + bw + 2, y: y(w.closed), width: bw, height: Math.max(0, H - B - y(w.closed)), class: 'bar bar-closed' }));
+  });
+  svg.append(svgEl('text', { x: L, y: 12, class: 'legend bar-opened' }, '■ opened'), svgEl('text', { x: L + 90, y: 12, class: 'legend bar-closed' }, '■ closed'),
+    svgEl('text', { x: L, y: H - 6, class: 'axis' }, `week of ${flow[0].week}`), svgEl('text', { x: W - R, y: H - 6, 'text-anchor': 'end', class: 'axis' }, `week of ${flow[flow.length - 1].week}`));
+  return svg;
+}
+const simpleTable = (head, rows) => el('div', { class: 'table-wrap' }, el('table', { class: 'nh-table' }, el('thead', {}, el('tr', {}, head.map(h => el('th', {}, h)))),
+  el('tbody', {}, rows.map(r => el('tr', {}, r.map(c => el('td', {}, c ?? '')))))));
+function renderRisk() {
+  const r = state.risk;
+  if (!r) return el('div', { class: 'empty' }, 'The risk trend did not load. Press Refresh.');
+  const items = r.items.filter(i => (state.riskAll || (i.status !== 'Fixed' && i.status !== 'False positive')) && matches([i.area, i.severity, i.title, i.object, i.owner, i.status, i.check, i.note].join(' ')));
+  const toggle = el('button', { type: 'button', onclick: () => { state.riskAll = !state.riskAll; render(); } }, state.riskAll ? 'Show open and accepted only' : `Show closed items too (${r.items.length} in all)`);
+  const pct = v => (v === null ? '' : `${v}%`);
+  return el('div', {},
+    el('div', { class: 'pad' },
+      el('p', {}, el('a', { href: '/api/risk/report.html', target: '_blank', rel: 'noopener' }, 'Open the risk trend report (SOC 2)'), ' · ',
+        el('a', { href: '/api/risk/evidence-pack.zip', download: '' }, 'Download the evidence pack (zip: report, register, trend, SHA256SUMS)')),
+      el('p', { class: 'small' }, `Every open item counts in the risk score: critical ${r.weights.critical}, high ${r.weights.high}, medium ${r.weights.medium}, low ${r.weights.low}. Fix-by targets: critical ${r.fixByDays.critical} days, high ${r.fixByDays.high}, medium ${r.fixByDays.medium}, low ${r.fixByDays.low}. Items close only on proof: a newer audit or inventory no longer shows them.`
+        + (r.startedAt ? ` Kept since ${day(r.startedAt)}; earlier days show AD CS findings only.` : '')),
+      el('h2', {}, 'Open risk over time'), riskChart(r.trend),
+      el('h2', {}, 'Opened and closed per week'), flowChart(r.flow),
+      el('h2', {}, 'By area'),
+      simpleTable(['Area', 'Open', 'Critical', 'High', 'Past fix-by', 'Risk accepted', 'Opened (30 days)', 'Fixed (30 days)', 'Median days to fix', 'Score'],
+        r.byArea.map(a => [linkButton(a.area, () => go(RISK_PAGE[a.area])), a.open, a.critical, a.high, a.overdue, a.accepted, a.opened30, a.fixed30, a.medianDaysToFix ?? '–', a.score])),
+      el('h2', {}, 'Time to closure against the fix-by targets'),
+      simpleTable(['Severity', 'Fix by (days)', 'Open', 'Past fix-by', 'Oldest open (days)', 'Fixed (90 days)', 'On time', 'Median days to fix'],
+        r.bySeverity.map(s => [sevBadge(s.severity), s.fixBy, s.open, s.overdue, s.oldestOpenDays ?? '–', s.fixed90, pct(s.onTime90) || '–', s.medianDaysToFix ?? '–'])),
+      el('h2', {}, 'Age of open items'),
+      simpleTable(['Age', 'Critical', 'High', 'Medium', 'Low'], r.aging.map(b => [b.label, b.critical, b.high, b.medium, b.low]))),
+    el('h2', { class: 'pad' }, 'Risk register ', toggle),
+    grid('risk-register', items, [
+      { key: 'sev', label: 'Severity', values: i => i.severity, sort: i => SEV_ORDER[i.severity], cell: i => sevBadge(i.severity) },
+      { key: 'status', label: 'Status', values: i => i.status, sort: i => RISK_ORDER[i.status], cell: i => badge(i.status, RISK_CLASS[i.status] || '') },
+      { key: 'area', label: 'Area', values: i => i.area },
+      { key: 'title', label: 'Item', values: i => i.title },
+      { key: 'object', label: 'Object', values: i => i.object },
+      { key: 'owner', label: 'Owner', values: i => i.owner || '' },
+      { key: 'age', label: 'Age (days)', values: i => String(i.ageDays ?? ''), sort: i => i.ageDays ?? -1, num: true },
+      { key: 'due', label: 'Fix by', values: i => (i.overdue ? 'overdue' : day(i.due)), sort: i => i.due || '', cell: i => (i.closedAt ? el('span', { class: 'small' }, `closed ${day(i.closedAt)}`) : i.overdue ? badge(`overdue (${day(i.due)})`, 'g-bad') : day(i.due)) }
+    ], showRisk, state.riskAll ? 'No items match.' : 'Nothing open. Use the button above to see closed items.'));
+}
+function showRisk(i) {
+  detail(i.title, [['Severity', sevBadge(i.severity)], ['Status', badge(i.status, RISK_CLASS[i.status] || '')], ['Area', i.area], ['Object', i.object], ['Check', i.check], ['Owner', i.owner],
+    ['First seen', i.firstSeen ? new Date(i.firstSeen).toLocaleString() : null], ['Fix by', i.due ? `${day(i.due)} (${i.fixBy} days for ${i.severity})${i.overdue ? ': overdue' : ''}` : null],
+    ['Closed', i.closedAt ? `${new Date(i.closedAt).toLocaleString()}${i.closedBy ? ` (${i.closedBy})` : ''}, ${i.daysToClose} days${i.onTime === null ? '' : i.onTime ? ', on time' : ', late'}` : null],
+    ['Note', i.note], ['Exact fix', i.fix]],
+  [el('p', {}, linkButton(`Open ${RISK_PAGE[i.area] === 'adcsfindings' ? 'Findings and audit report' : i.area === 'Detections' ? 'Detections' : i.area === 'Certificate expiry' ? 'Expiry' : 'Posture'} to work on it`, () => go(RISK_PAGE[i.area]))),
+    el('p', { class: 'small' }, 'This page only reads. Owners, status and notes are set where the item lives: AD CS findings on Findings and audit report, alerts on Detections; certificate items close when the certificate is renewed or fixed.')]);
+}
+
 // ---- Detections: hunting rules for certificate, private key and app credential abuse, mapped to MITRE ATT&CK.
 // Read-only towards Defender and Entra (server/detections.mjs); people set status, notes and suppressions here.
 const ALERT_CLASS = { New: 'g-bad', Investigating: 'g-warn', 'False positive': '', Resolved: 'g-ok' };
 const ALERT_ORDER = { New: 0, Investigating: 1, Resolved: 2, 'False positive': 3 };
 const RUN_LABEL = { ok: ['Running', 'g-ok'], permission: ['Needs permission', 'g-warn'], error: ['Failing', 'g-bad'], off: ['Not running', ''] };
-const SOURCE_LABEL = { defender: 'Defender advanced hunting', entra: 'Entra audit log', inventory: 'c360 inventory' };
+const SOURCE_LABEL = { defender: 'Defender advanced hunting', entra: 'Entra audit log', aws: 'AWS CloudTrail', gcp: 'Google Cloud audit logs', inventory: 'c360 inventory' };
+const PERMISSION_KIND = { defender: 'Microsoft Graph, application, read-only', entra: 'Microsoft Graph, application, read-only', aws: 'IAM action on the c360-collector user, read-only', gcp: 'IAM role on the c360-collector service account, read-only' };
+const CLOUD_NAME = { aws: 'AWS', gcp: 'Google Cloud' };
 const runBadge = r => badge(RUN_LABEL[r.state]?.[0] || r.state, RUN_LABEL[r.state]?.[1] || '');
 const mitreLink = id => el('a', { href: `https://attack.mitre.org/techniques/${id.replace('.', '/')}/`, target: '_blank', rel: 'noopener noreferrer' }, id);
 async function loadDetections() {
@@ -875,7 +979,9 @@ function renderDetections() {
   if (!d) return el('div', { class: 'empty' }, 'Detections did not load. Press Refresh.');
   const showSup = Boolean(state.showSuppressed);
   const alerts = d.alerts.filter(a => (showSup || !a.suppressed) && matches([a.rule, a.ruleId, a.entity.name, a.actor, a.summary, a.status, a.note, ...a.mitre].join(' ')));
-  const waiting = d.rules.filter(r => r.run.state === 'permission');
+  const waiting = d.rules.filter(r => r.run.state === 'permission' && (r.source === 'defender' || r.source === 'entra'));
+  // AWS and Google Cloud rules that are off or blocked: one setup command per cloud (it connects or repairs it).
+  const clouds = ['aws', 'gcp'].filter(src => d.setup?.[src] && d.rules.some(r => r.source === src && r.run.state !== 'ok'));
   const supToggle = el('input', { type: 'checkbox' });
   supToggle.checked = showSup;
   supToggle.addEventListener('change', () => { state.showSuppressed = supToggle.checked; render(); });
@@ -883,7 +989,9 @@ function renderDetections() {
     el('div', { class: 'pad' },
       el('p', {}, d.collectedAt ? `Last detection run ${new Date(d.collectedAt).toLocaleString()} on ${d.collectedOn}. Rules look back one day and run with every collection.` : 'The detections collector has not run yet. It runs with the hourly collection, or press Run collectors now on the Collectors page.'),
       waiting.length ? el('div', { class: 'cmd' }, el('p', {}, `${waiting.length} rule${waiting.length === 1 ? ' waits' : 's wait'} for a read-only Microsoft Graph permission on the collector app (${[...new Set(waiting.map(r => r.permission))].join(' and ')}). On ${state.hostName}, in PowerShell 7, as a Global Administrator or Privileged Role Administrator, from the c360 folder:`),
-        cmdBox(state.hostName, `pwsh -File .\\${d.grantScript.replace(/\//g, '\\')} -Apply`)) : null),
+        cmdBox(state.hostName, `pwsh -File .\\${d.grantScript.replace(/\//g, '\\')} -Apply`)) : null,
+      ...clouds.map(src => el('div', { class: 'cmd' }, el('p', {}, `The ${CLOUD_NAME[src]} rules are not running (${d.rules.find(r => r.source === src && r.run.state !== 'ok').run.message || 'not run yet'}). On ${state.hostName}, in PowerShell 7, from the c360 folder (it connects ${CLOUD_NAME[src]} read-only, or repairs the connection):`),
+        cmdBox(state.hostName, `pwsh -File .\\${d.setup[src].replace(/\//g, '\\')} -Apply`)))),
     el('h2', { class: 'pad' }, 'Alerts'),
     el('div', { class: 'pad small' }, el('label', { class: 'check' }, supToggle, ` Show suppressed alerts (${d.summary.suppressed})`)),
     grid('detections-alerts', alerts, [
@@ -924,7 +1032,7 @@ function showRule(r) {
     ['Severity', sevBadge(r.severity)], ['MITRE ATT&CK', el('div', {}, r.mitre.map(m => el('div', {}, mitreLink(m.id), ` ${m.name} (${m.tactic})`)))],
     ['What it means', r.what], ['False positives', r.falsePositives], ['What to do', el('ol', {}, r.response.map(x => el('li', {}, x)))],
     ['Last run', r.run.ranAt ? `${new Date(r.run.ranAt).toLocaleString()}${r.run.rows !== null && r.run.rows !== undefined ? `: ${r.run.rows} rows, ${r.run.hits} hits` : ''}` : null],
-    ['Permission', r.permission ? `${r.permission} (Microsoft Graph, application, read-only)` : 'none: uses c360\'s own inventory']],
+    ['Permission', r.permission ? `${r.permission} (${PERMISSION_KIND[r.source]})` : 'none: uses c360\'s own inventory']],
   [r.kql ? cmdBox('KQL (paste into Defender > Hunting > Advanced hunting to run it yourself)', r.kql) : null]);
 }
 function showAlert(a) {
@@ -1036,24 +1144,28 @@ const COLLECTOR_READS = {
   servicenow: 'ServiceNow "Certificate Revocation" requests (one read-only GET; nothing is written)',
   entra: 'Microsoft Entra apps: client secrets, app certificates and SAML signing certificates with expiry (read-only Graph, shared f360-collector)',
   keyvault: 'Azure Key Vault: names and dates of secrets, keys and certificates (list only; values are never read)',
+  awscloud: 'AWS: ACM certificates, Secrets Manager secret names and customer-managed KMS keys in the configured regions (read-only IAM user; secret values are never read)',
+  gcpcloud: 'Google Cloud: Certificate Manager and load balancer certificates, Secret Manager secret names in the configured projects (read-only service account; secret values are never read)',
   secrets: 'Secret names on this computer: every SecretManagement vault (Get-SecretInfo only) and secret files (path and dates only, never opened)',
   renewal: 'Certificates installed on this computer by a c360 renewal (reported by Request-C360Renewal.ps1), with their TPM keys',
-  detections: 'Detections: hunting rules for certificate, private key and app credential abuse in Microsoft Defender advanced hunting and the Entra audit log (read-only Graph)'
+  digicert: 'DigiCert CertCentral: certificates on your issued and revoked orders (read-only Services API, GET only). Built from DigiCert\'s API documentation, not yet tested against a live account',
+  sectigo: 'Sectigo Certificate Manager: issued, revoked and expired SSL certificates (read-only SCM REST API, GET only). Built from Sectigo\'s API documentation, not yet tested against a live account',
+  detections: 'Detections: hunting rules for certificate, private key and credential abuse in Microsoft Defender advanced hunting, the Entra audit log, AWS CloudTrail and Google Cloud audit logs (read-only)'
 };
 // Parent groups and display names (collector ids stay as the envelopes name them).
 const COLLECTOR_GROUPS = [
   ['Certificate authorities', { adcs: 'AD CS', adcsaudit: 'AD CS hardening audit', ejbca: 'EJBCA', openbao: 'OpenBao' }],
-  ['Cloud', { aws: 'AWS', azure: 'Azure', entra: 'Microsoft Entra', keyvault: 'Azure Key Vault' }],
+  ['Cloud', { aws: 'AWS Private CA (lab)', awscloud: 'AWS (ACM, Secrets Manager, KMS)', gcpcloud: 'Google Cloud (Certificate Manager, Secret Manager)', azure: 'Azure', entra: 'Microsoft Entra', keyvault: 'Azure Key Vault' }],
   ['HSM', { luna: 'Thales Luna' }],
   ['Platforms', { kubernetes: 'Kubernetes' }],
   // WebTrust = publicly trusted CAs (audited under WebTrust, in browser root stores). c360 sees them through the
   // public CT logs and the Posh-ACME files; Let's Encrypt is the one you use.
-  ['WebTrust', { ct: "Let's Encrypt and other public CAs (CT logs)", file: "Let's Encrypt (Posh-ACME files)" }],
+  ['WebTrust', { ct: "Let's Encrypt and other public CAs (CT logs)", file: "Let's Encrypt (Posh-ACME files)", digicert: 'DigiCert (CertCentral)', sectigo: 'Sectigo (Certificate Manager)' }],
   ['Discovery', { endpoint: 'Endpoints', tlsscan: 'TLS sweep' }],
   ['Local', { windows: 'Windows', secrets: 'Secrets (vaults, files)' }],
   ['Tickets', { servicenow: 'ServiceNow' }],
   ['Renewals', { renewal: 'c360 renewal' }],
-  ['Security operations', { detections: 'Detections (Defender, Entra audit)' }]
+  ['Security operations', { detections: 'Detections (Defender, Entra audit, CloudTrail, Google audit logs)' }]
 ];
 const groupOf = id => COLLECTOR_GROUPS.findIndex(([, m]) => id in m);
 const groupRank = id => (groupOf(id) < 0 ? 99 : groupOf(id));
@@ -1112,7 +1224,7 @@ function renderCollectors() {
     grid('collectors', [...inv.collectors].sort((a, b) => groupRank(a.collector) - groupRank(b.collector) || collectorName(a.collector).localeCompare(collectorName(b.collector))), [
       { key: 'health', label: 'Health', values: c => collectorHealth(c), cell: c => badge(collectorHealth(c), HEALTH_CLASS[collectorHealth(c)]) },
       { key: 'group', label: 'Group', values: c => collectorGroup(c.collector), sort: c => groupRank(c.collector), cell: c => el('strong', {}, collectorGroup(c.collector)) },
-      { key: 'collector', label: 'Collector', values: c => collectorName(c.collector) },
+      { key: 'collector', label: 'Collector', values: c => collectorName(c.collector), cell: c => el('span', {}, collectorName(c.collector), c.liveTested === false ? el('div', {}, badge('Not tested against a live account', 'g-warn')) : null) },
       { key: 'reads', label: 'What it reads', values: c => COLLECTOR_READS[c.collector] || c.collector, cell: c => el('span', { class: 'small' }, COLLECTOR_READS[c.collector] || '') },
       { key: 'host', label: 'Computer (ran on)', values: c => c.host },
       { key: 'when', label: 'Collected', values: c => new Date(c.collectedAt).toLocaleString(), sort: c => c.collectedAt },
@@ -1194,21 +1306,21 @@ function showKey(k) {
   ]);
 }
 
-const ADCS_TABS = ['adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'detections'];
-const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'detections', 'adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
+const ADCS_TABS = ['adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'detections', 'risk'];
+const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'detections', 'adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'risk', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
 function render() {
   if (!state.inv) return;
   document.querySelectorAll('.side [data-tab]').forEach(b => { if (b.dataset.tab === state.tab) { b.setAttribute('aria-current', 'page'); $('page-title').textContent = b.textContent; } else b.removeAttribute('aria-current'); });
   const t = state.tab, certTab = t === 'issued' || t === 'allocations' || t === 'expiry' || t === 'posture', inventoryTab = INVENTORY_TABS.includes(t);
   $('tiles').hidden = $('filters').hidden = !inventoryTab;
-  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (t === 'adcsissued') adcsIssuedTiles(); else if (t === 'adcshealth') adcsHealthTiles(); else if (t === 'adcsfindings') adcsFindingsTiles(); else if (t === 'adcstargets') adcsTargetsTiles(); else if (t === 'detections') detectionTiles(); else if (inventoryTab) tiles();
+  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (t === 'adcsissued') adcsIssuedTiles(); else if (t === 'adcshealth') adcsHealthTiles(); else if (t === 'adcsfindings') adcsFindingsTiles(); else if (t === 'adcstargets') adcsTargetsTiles(); else if (t === 'detections') detectionTiles(); else if (t === 'risk') riskTiles(); else if (inventoryTab) tiles();
   $('showDone').closest('.check').hidden = t !== 'expiry';
   $('sharedOnly').closest('.check').hidden = t !== 'allocations';
   $('status').disabled = $('hideCa').disabled = $('hidePlatform').disabled = $('source').disabled = !certTab;
   $('hsmStore').hidden = t !== 'hsm';
   for (const id of ['source', 'status']) $(id).hidden = t === 'secrets' || ADCS_TABS.includes(t);
   for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets' || ADCS_TABS.includes(t);
-  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, adcsissued: renderAdcsIssued, adcshealth: renderAdcsHealth, adcsfindings: renderAdcsFindings, adcstargets: renderAdcsTargets, detections: renderDetections, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
+  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, adcsissued: renderAdcsIssued, adcshealth: renderAdcsHealth, adcsfindings: renderAdcsFindings, adcstargets: renderAdcsTargets, detections: renderDetections, risk: renderRisk, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
   if ($('guide').dataset.tab !== t || state.guideStale) { $('guide').replaceChildren(pageGuide(t) || ''); $('guide').dataset.tab = t; state.guideStale = false; }
   $('view').replaceChildren(pages[t]());
 }

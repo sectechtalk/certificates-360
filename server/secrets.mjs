@@ -6,14 +6,18 @@
 //             secret files (Docker secret files, the DPoD client config, ACME account keys, folders you list)
 //   keyvault  (container, server/keyvault.mjs)        Azure Key Vault secrets, keys and certificates (list only)
 //   entra     (container, server/entra.mjs)           Entra app client secrets, app and SAML certificates
+//   awscloud  (container, server/aws.mjs)             AWS Secrets Manager secret names, customer-managed KMS keys
+//   gcpcloud  (container, server/gcp.mjs)             Google Cloud Secret Manager secret names
 const DAY = 24 * 60 * 60 * 1000;
 export const STALE_DAYS = 365;
 export const SECRET_KINDS = {
   'vault-secret': 'Vault secret', 'secret-file': 'Secret file',
   'keyvault-secret': 'Key Vault secret', 'keyvault-key': 'Key Vault key', 'keyvault-certificate': 'Key Vault certificate',
+  'aws-secret': 'AWS Secrets Manager secret', 'aws-kms-key': 'AWS KMS key', 'gcp-secret': 'Google Secret Manager secret',
   'app-client-secret': 'Entra app client secret', 'app-certificate': 'Entra app certificate', 'saml-signing-certificate': 'Entra SAML signing certificate'
 };
-const HOST_KINDS = ['vault-secret', 'secret-file', 'keyvault-secret', 'keyvault-key', 'keyvault-certificate'];
+const HOST_KINDS = ['vault-secret', 'secret-file', 'keyvault-secret', 'keyvault-key', 'keyvault-certificate', 'aws-secret', 'aws-kms-key', 'gcp-secret'];
+const STORE_TYPES = ['secretmanagement', 'file', 'azure-keyvault', 'aws-secretsmanager', 'aws-kms', 'gcp-secretmanager'];
 
 const str = (v, n) => (v === null || v === undefined ? null : String(v).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, n) || null);
 const iso = v => (v && !Number.isNaN(Date.parse(v)) ? new Date(v).toISOString() : null);
@@ -25,7 +29,7 @@ export function cleanSecret(s, host) {
   if (!name || !store) return null;
   const out = {
     kind: s.kind, name, store,
-    storeType: ['secretmanagement', 'file', 'azure-keyvault'].includes(s.storeType) ? s.storeType : null,
+    storeType: STORE_TYPES.includes(s.storeType) ? s.storeType : null,
     computer: str(s.computer, 100) || str(host, 100),
     tenant: str(s.tenant, 100),
     location: str(s.location, 600),
@@ -57,6 +61,8 @@ export function rotateSteps(s, site = {}) {
         ? `${on}: pwsh -File "${site.scriptsDir}\\Register-C360EntraCollector.ps1" -Apply -NewSecret (makes a new 12-month client secret on app C360-Collector, stores it in vault ${v}, rebuilds c360). Then delete the old secret on the app in the Entra admin center.`
         : `Entra admin center > App registrations > the c360 collector app > Certificates & secrets > New client secret. ${on}: Set-Secret -Vault ${v} -Name f360-client-secret, then run scripts\\Initialize-C360Host.ps1 -Apply and rebuild c360 (docker compose up -d --build). Then delete the old secret on the app.`;
       if (s.name === 'c360-defender-secret') return `${on}: pwsh -File ${repo}\\tools\\Register-C360DefenderApp.ps1 -Apply -NewSecret (new 12-month client secret on app C360-Defender-LiveResponse, stored in vault ${v}). Check: tools\\Invoke-C360Defender.ps1 -Check. Then delete the old secret on the app in the Entra admin center.`;
+      if (s.name === 'aws-c360-collector') return `Access key of the read-only IAM user c360-collector. ${on}: pwsh -File ${repo}\\tools\\Connect-C360Aws.ps1 -Apply -NewKey (makes a new key, stores it in vault ${v}, deletes the old one, restarts c360).`;
+      if (s.name === 'gcp-c360-collector') return `Key of the read-only Google Cloud service account c360-collector. ${on}: pwsh -File ${repo}\\tools\\Connect-C360Gcp.ps1 -Apply -NewKey (makes a new key, stores it in vault ${v}, deletes the old ones, restarts c360).`;
       if (s.name === 'servicenow') return `Change the password in ServiceNow, then ${onLow}: Set-Secret -Vault ${v} -Name servicenow -Secret (Get-Credential) -Metadata @{ Url = 'https://<instance>.service-now.com' }.`;
       return `Change it at the system that issued it, then ${onLow}: Set-Secret -Vault ${v} -Name ${s.name}. Check: Get-SecretInfo -Vault ${v} -Name ${s.name}.`;
     case 'secret-file':
@@ -67,8 +73,18 @@ export function rotateSteps(s, site = {}) {
     case 'keyvault-secret': return `Azure portal > Key vaults > ${s.store.replace(/^Key Vault /, '')} > Secrets > ${s.name} > New version, or: az keyvault secret set --vault-name ${s.store.replace(/^Key Vault /, '')} --name ${s.name} --file <file with the new value>. Then update whatever reads it.`;
     case 'keyvault-key': return `Azure portal > Key vaults > ${s.store.replace(/^Key Vault /, '')} > Keys > ${s.name} > Rotate now (or set a rotation policy), or: az keyvault key rotate --vault-name ${s.store.replace(/^Key Vault /, '')} --name ${s.name}.`;
     case 'keyvault-certificate': return `Azure portal > Key vaults > ${s.store.replace(/^Key Vault /, '')} > Certificates > ${s.name} > New version (or turn on auto-renew in its issuance policy).`;
+    case 'aws-secret': return `AWS console > Secrets Manager (${s.vault || 'its region'}) > ${s.name} > Rotate secret now (or Configure rotation), or: aws secretsmanager rotate-secret --secret-id ${s.name} --region ${s.vault || '<region>'}. Without a rotation function: change it at the system that issued it, then aws secretsmanager put-secret-value --secret-id ${s.name} --secret-string file://<file>.`;
+    case 'aws-kms-key': return `AWS console > Key Management Service (${s.vault || 'its region'}) > Customer managed keys > ${s.name} > Key rotation > Rotate now, or turn on automatic rotation: aws kms enable-key-rotation --key-id ${s.location || s.name}.`;
+    case 'gcp-secret': return `Google Cloud console > Security > Secret Manager > ${s.name} > New version (then disable the old version once nothing reads it), or: gcloud secrets versions add ${s.name} --project ${s.tenant || '<project>'} --data-file=<file>.`;
     default: return null;
   }
+}
+
+function scopeOf(s) {
+  if (!s.tenant) return s.computer;
+  if (s.storeType === 'aws-secretsmanager' || s.storeType === 'aws-kms') return `AWS account ${s.tenant}`;
+  if (s.storeType === 'gcp-secretmanager') return `Google Cloud project ${s.tenant}`;
+  return `Azure tenant ${s.tenant}`;
 }
 
 function statusOf(expiresAt, now, expiringDays) {
@@ -83,7 +99,7 @@ export function secretRows(hostSecrets, entraCredentials, now = new Date(), expi
   for (const s of hostSecrets) {
     const changed = s.updatedAt || s.createdAt;
     rows.push({ ...s, ...statusOf(s.expiresAt, now, expiringDays), kindLabel: SECRET_KINDS[s.kind],
-      where: s.store, scope: s.tenant ? `Azure tenant ${s.tenant}` : s.computer,
+      where: s.store, scope: scopeOf(s),
       ageDays: changed ? Math.floor((now.getTime() - Date.parse(changed)) / DAY) : null,
       rotate: rotateSteps(s, site), manageUrl: null, sample: false });
   }

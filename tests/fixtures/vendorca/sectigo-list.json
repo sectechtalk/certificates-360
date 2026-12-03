@@ -1,0 +1,4 @@
+[
+  { "sslId": 4001, "commonName": "app.example.test", "serialNumber": "11:22:33" },
+  { "sslId": 4002, "commonName": "broken.example.test", "serialNumber": "44:55:66" }
+]

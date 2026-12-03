@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="style.css">
   <script src="theme.js"></script>
   <script type="module" src="shell.js"></script>
+  <script type="module" src="favorites.js"></script>
   <script type="module" src="auth.js"></script>
 </head>
 <body>
@@ -18,6 +19,7 @@
         <div><div class="brand-name">Certificates 360</div><div class="brand-sub">Certificates and keys</div></div>
       </div>
       <div id="app-switcher" class="app-switcher" data-app="c-360"></div>
+      <div id="fav-side" class="side fav-side" role="group" aria-label="Favorite pages" hidden></div>
       <div class="side">
         <a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"></span>New hire</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="inventory"><span>Inventory</span><span class="nav-chevron" aria-hidden="true"></span></button>
@@ -35,6 +37,7 @@
         <a class="nav-item" href="#adcshealth" data-tab="adcshealth"><span data-nav-icon="heart-pulse"></span>CA hierarchy and health</a>
         <a class="nav-item" href="#adcsfindings" data-tab="adcsfindings"><span data-nav-icon="clipboard-list"></span>Findings and audit report</a>
         <a class="nav-item" href="#adcstargets" data-tab="adcstargets"><span data-nav-icon="server"></span>AD CS targets</a>
+        <a class="nav-item" href="#risk" data-tab="risk"><span data-nav-icon="activity"></span>Risk trend</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="detect"><span>Detect and respond</span><span class="nav-chevron" aria-hidden="true"></span></button>
         <a class="nav-item" href="#detections" data-tab="detections"><span data-nav-icon="siren"></span>Detections</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="changes"><span>Changes</span><span class="nav-chevron" aria-hidden="true"></span></button>
@@ -52,11 +55,14 @@
       <div id="auth-banner" class="auth-banner" role="status" hidden></div>
       <div class="context">
         <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="rail" aria-expanded="false">Menu</button>
+        <button id="rail-toggle" class="rail-toggle" type="button" aria-controls="rail" aria-expanded="true">Hide menu</button>
         <h1 id="page-title">New hire</h1>
+        <button id="fav-toggle" class="fav-toggle" type="button" aria-pressed="false">Add to favorites</button>
         <span id="generated" class="muted"></span>
         <span id="activity" class="activity" role="status" aria-live="polite" hidden></span>
         <button id="refresh" type="button">Refresh</button>
       </div>
+      <nav id="fav-bar" class="fav-bar" aria-label="Favorite pages" hidden></nav>
       <section id="guide" class="guide-wrap" aria-label="About this page"></section>
       <section id="tiles" class="tiles" aria-label="Summary"></section>
       <div class="filters" id="filters">

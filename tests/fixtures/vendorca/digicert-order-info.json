@@ -1,0 +1,11 @@
+{
+  "id": 1000002,
+  "certificate": {
+    "id": 2000002, "thumbprint": "AB0123456789C0D1EF234AB56C7890DE12ABC3DE", "serial_number": "123a56bc78d9e0a1234b567c89d01e23",
+    "common_name": "old.example.test", "dns_names": ["old.example.test"], "date_created": "2026-01-10T00:00:00+00:00",
+    "valid_from": "2026-01-10", "valid_till": "2027-01-10", "days_remaining": 44, "signature_hash": "sha256", "key_size": 2048,
+    "ca_cert": { "id": "DF3689F672CCB90C", "name": "Example TLS RSA SHA256 2020 CA1" }
+  },
+  "status": "issued",
+  "product": { "name_id": "ssl_basic", "name": "Basic OV", "type": "ssl_certificate" }
+}

@@ -9,6 +9,11 @@
      Also writes the Entra collector's client secret (secret f360-client-secret in the same vault) to the Docker
      secret file C360_F360_SECRET_FILE (default .\local\secrets\f360-client-secret, same ACL). If the vault has no
      such secret yet, the file is left empty and the entra collector shows the sample tenant. Never printed.
+     Same for the commercial CA collectors: secrets digicert-api-key and sectigo-secret go to the Docker secret files
+     C360_DIGICERT_HOST_SECRET_FILE / C360_SECTIGO_HOST_SECRET_FILE (empty = that collector stays off). Never printed.
+     Same for the AWS and Google Cloud collector keys (vault secrets aws-c360-collector and gcp-c360-collector, files
+     C360_AWS_SECRET_FILE / C360_GCP_SECRET_FILE, default .\local\secrets\...): empty until Connect-C360Aws.ps1 /
+     Connect-C360Gcp.ps1 has stored a key, and empty means that cloud is off.
   2. Checks the Thales DPoD Linux client folder C360_LUNA_CLIENT_DIR.
   3. Registers a per-user scheduled task "c360 windows collector" (hourly) that runs the collectors a Linux
      container can't: the Windows certificate stores and TPM on this PC, and the read-only ServiceNow revocation
@@ -39,6 +44,11 @@ $LunaLinuxClient = Resolve-Local ($LunaLinuxClient ? $LunaLinuxClient : ($dotenv
 $Vault = $Vault ? $Vault : ($dotenv.C360_SECRET_VAULT ?? 'c360')
 $SecretDir = Split-Path -Parent $PinFile
 $F360SecretFile = Resolve-Local ($dotenv.C360_F360_SECRET_FILE ?? './local/secrets/f360-client-secret')
+# Commercial CA collectors (DigiCert CertCentral, Sectigo SCM): vault secret -> Docker secret file. Empty = collector off.
+$VendorCaSecrets = @(
+    @{ Name = 'digicert-api-key'; File = (Resolve-Local ($dotenv.C360_DIGICERT_HOST_SECRET_FILE ?? './local/secrets/digicert-api-key')); What = 'DigiCert CertCentral collector' }
+    @{ Name = 'sectigo-secret';   File = (Resolve-Local ($dotenv.C360_SECTIGO_HOST_SECRET_FILE ?? './local/secrets/sectigo-secret'));   What = 'Sectigo Certificate Manager collector' }
+)
 function Step($m) { Write-Host ($(if ($Apply) { "[APPLY] " } else { "[DRYRUN] " }) + $m) }
 
 Step "folders $Repo\data\inbox, $Repo\data\csr and $Repo\data\tests"
@@ -64,6 +74,35 @@ if ($Apply) {
     [IO.File]::WriteAllText($F360SecretFile, "$f360")   # no newline, no output; empty = sample tenant
     Write-Host $(if ($f360) { '        written (value not shown)' } else { '        vault has no f360-client-secret yet: empty file, the Entra page shows the sample tenant' })
     $f360 = $null
+}
+
+foreach ($v in $VendorCaSecrets) {
+    Step "$($v.What) secret file $($v.File) from vault $Vault secret $($v.Name) (empty if not there yet)"
+    if ($Apply) {
+        $dir = Split-Path -Parent $v.File
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        icacls $dir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" 'SYSTEM:(OI)(CI)F' | Out-Null
+        $val = try { Get-Secret -Vault $Vault -Name $v.Name -AsPlainText -ErrorAction Stop } catch { $null }
+        [IO.File]::WriteAllText($v.File, "$val")   # no newline, no output; empty = collector off
+        Write-Host $(if ($val) { '        written (value not shown)' } else { "        vault has no $($v.Name) yet: empty file, the collector stays off" })
+        $val = $null
+    }
+}
+
+# AWS and Google Cloud collector keys (tools/Connect-C360Aws.ps1 / Connect-C360Gcp.ps1 store them in the vault).
+# compose.yaml mounts both files as Docker secrets, so they must exist even when empty (empty = collector off).
+foreach ($c in @(@{ Name = 'aws-c360-collector'; Env = 'C360_AWS_SECRET_FILE'; What = 'AWS collector key' }, @{ Name = 'gcp-c360-collector'; Env = 'C360_GCP_SECRET_FILE'; What = 'Google Cloud collector key' })) {
+    $file = Resolve-Local ($dotenv[$c.Env] ?? "./local/secrets/$($c.Name)")
+    Step "$($c.What) file $file from vault $Vault secret $($c.Name) (empty if not there yet)"
+    if ($Apply) {
+        $dir = Split-Path -Parent $file
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        icacls $dir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" 'SYSTEM:(OI)(CI)F' | Out-Null
+        $v = try { Get-Secret -Vault $Vault -Name $c.Name -AsPlainText -ErrorAction Stop } catch { $null }
+        [IO.File]::WriteAllText($file, "$v")   # no output; empty = that cloud is not connected
+        Write-Host $(if ($v) { '        written (value not shown)' } else { "        vault has no $($c.Name) yet: empty file, that cloud stays off" })
+        $v = $null
+    }
 }
 
 Step "Thales DPoD Linux client at $LunaLinuxClient"

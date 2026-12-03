@@ -1,0 +1,26 @@
+{
+  "orders": [
+    {
+      "id": 1000001,
+      "certificate": { "id": 2000001, "common_name": "app.example.test", "dns_names": ["app.example.test"], "valid_till": "2027-05-28", "days_remaining": 182, "signature_hash": "sha256" },
+      "status": "issued", "is_renewed": false, "date_created": "2026-05-28T00:30:45+00:00",
+      "organization": { "id": 112233, "name": "Contoso Example Ltd" }, "validity_years": 1, "disable_renewal_notifications": false,
+      "container": { "id": 5, "name": "Contoso" }, "product": { "name_id": "ssl_basic", "name": "Basic OV", "type": "ssl_certificate" },
+      "product_name_id": "ssl_basic", "has_duplicates": false, "duplicates_count": 0, "has_reissues": false, "reissues_count": 0
+    },
+    {
+      "id": 1000002,
+      "certificate": { "id": 2000002, "common_name": "old.example.test", "dns_names": ["old.example.test"], "valid_till": "2027-01-10", "days_remaining": 44, "signature_hash": "sha256" },
+      "status": "issued", "is_renewed": false, "date_created": "2026-01-10T00:00:00+00:00",
+      "organization": [], "validity_years": 1, "container": { "id": 5, "name": "Contoso" },
+      "product": { "name_id": "ssl_basic", "name": "Basic OV", "type": "ssl_certificate" }, "product_name_id": "ssl_basic"
+    },
+    {
+      "id": 1000003,
+      "certificate": { "id": null, "common_name": "pending.example.test", "dns_names": ["pending.example.test"], "signature_hash": "sha256" },
+      "status": "pending", "date_created": "2026-11-20T00:00:00+00:00", "organization": [],
+      "product": { "name_id": "ssl_basic", "name": "Basic OV", "type": "ssl_certificate" }
+    }
+  ],
+  "page": { "total": 3, "limit": 1000, "offset": 0 }
+}

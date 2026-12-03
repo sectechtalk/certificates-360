@@ -73,12 +73,13 @@ function Gd($method, $path, $body) {
     if ($null -ne $body) { $p.Body = (ConvertTo-Json -InputObject @($body) -Depth 5); $p.ContentType = 'application/json' }
     Invoke-RestMethod @p
 }
-function GdRecords($type) { try { @(Gd GET "/v1/domains/$zone/records/$type/$record") } catch { @() } }
+# Only real records: GoDaddy answers [] for a name with none, which must count as zero records (not one empty one).
+function GdRecords($type) { try { @(@(Gd GET "/v1/domains/$zone/records/$type/$record") | Where-Object { $_ -and $_.data }) } catch { @() } }
 
 # ---- DNS record ----
 $cname = GdRecords 'CNAME'
 $others = @(foreach ($t in 'A', 'AAAA', 'TXT', 'MX') { GdRecords $t })
-$current = @($cname.data | ForEach-Object { $_.TrimEnd('.').ToLower() })
+$current = @($cname | ForEach-Object { ([string]$_.data).TrimEnd('.').ToLower() })
 if ($current -contains $PagesHost) { Pass "CNAME $HostName -> $PagesHost" }
 elseif ($cname.Count) { Fail "CNAME $HostName points to $($current -join ', '), not GitHub Pages; not touching it" "change or delete that record yourself at GoDaddy, then run this again" }
 elseif ($others.Count) { Fail "$HostName already has DNS records ($(@($others | ForEach-Object { "$($_.type) $($_.data)" }) -join ', ')); not touching them" "move whatever uses this name first (for a c360 LAN name: tools/Invoke-C360LanTls.ps1 -HostName <new name> -Apply removes the old A record), then run this again" }
@@ -88,7 +89,7 @@ else { Plan "add CNAME $HostName -> $PagesHost at GoDaddy" }
 # ---- live checks (public DNS and the site itself) ----
 try {
     $ans = Resolve-DnsName -Name $HostName -Server 1.1.1.1 -DnsOnly -ErrorAction Stop
-    $cn = @($ans | Where-Object { $_.QueryType -eq 'CNAME' } | ForEach-Object { $_.NameHost.TrimEnd('.').ToLower() })
+    $cn = @($ans | Where-Object { $_.QueryType -eq 'CNAME' -and $_.NameHost } | ForEach-Object { ([string]$_.NameHost).TrimEnd('.').ToLower() })
     if ($cn -contains $PagesHost) { Pass "public DNS (1.1.1.1): $HostName -> $PagesHost" }
     else { Warn "public DNS does not show the CNAME yet ($(@($ans | ForEach-Object { "$($_.QueryType) $($_.NameHost ?? $_.IPAddress)" }) -join ', ')); GoDaddy changes usually show within 10 minutes" }
 } catch { Warn "public DNS has no answer for $HostName yet ($($_.Exception.Message.Split([Environment]::NewLine)[0]))" }

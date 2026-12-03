@@ -17,8 +17,8 @@ test('every rule has an id, source, severity, ATT&CK techniques that exist, tria
   const ids = RULES.map(r => r.id);
   assert.equal(new Set(ids).size, ids.length);
   for (const r of RULES) {
-    assert.match(r.id, /^[DEI]\d$/);
-    assert.ok(['defender', 'entra', 'inventory'].includes(r.source));
+    assert.match(r.id, /^[DEIAG]\d$/);
+    assert.ok(['defender', 'entra', 'aws', 'gcp', 'inventory'].includes(r.source));
     assert.ok(['critical', 'high', 'medium', 'low'].includes(r.severity));
     assert.ok(r.mitre.length >= 1);
     for (const m of r.mitre) { assert.match(m, /^T\d{4}(\.\d{3})?$/); assert.ok(TECHNIQUES[m], `${r.id}: ${m} missing from TECHNIQUES`); }
@@ -29,6 +29,8 @@ test('every rule has an id, source, severity, ATT&CK techniques that exist, tria
       assert.match(r.kql, /\| project Timestamp, DeviceName, AccountName, FileName, FolderPath, CommandLine, RegistryKey, SHA256, ReportId/);
     }
     if (r.source === 'entra') assert.ok(r.audit instanceof RegExp);
+    if (r.source === 'aws') assert.ok(r.events.length >= 1 && r.events.every(n => /^[A-Z][A-Za-z]+$/.test(n)), `${r.id}: CloudTrail event names`);
+    if (r.source === 'gcp') assert.ok(r.methods.length >= 1, `${r.id}: audit log methods`);
   }
 });
 
@@ -84,7 +86,9 @@ test('collector: with the permissions it runs every Defender rule and the audit 
 test('collector: a 403 from Defender reads as a missing permission; sign-in errors never echo the secret', async () => {
   const e = await collectDetections({ env: ENV, now: () => NOW, fetchImpl: async url => (url.includes('/oauth2/') ? json({ access_token: jwt(['ThreatHunting.Read.All', 'AuditLog.Read.All']) })
     : json({ error: { message: 'Forbidden' } }, 403)) });
-  assert.ok(e.detections.runs.every(r => r.state === 'permission'));
+  const ms = id => ['defender', 'entra'].includes(RULES.find(r => r.id === id).source);
+  assert.ok(e.detections.runs.filter(r => ms(r.ruleId)).every(r => r.state === 'permission'));
+  assert.ok(e.detections.runs.filter(r => !ms(r.ruleId)).every(r => r.state === 'off'), 'AWS and Google rules are off until those clouds are connected');
   const bad = await collectDetections({ env: ENV, now: () => NOW, fetchImpl: async () => json({ error: 'invalid_client', error_description: `bad secret ${SECRET}` }, 401) });
   assert.equal(bad.errors.length, 1);
   assert.ok(!bad.errors[0].includes(SECRET));

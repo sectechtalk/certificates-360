@@ -15,9 +15,10 @@ RUN apt-get update \
  && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production PORT=3360 C360_BIND=0.0.0.0 C360_INBOX=/data/inbox C360_TESTS=/data/tests C360_CSR=/data/csr \
-    C360_COLLECT_MINUTES=60 C360_COLLECT_SOURCES=pkilab,luna,ct,file,tlsscan,entra,keyvault,detections \
+    C360_COLLECT_MINUTES=60 C360_COLLECT_SOURCES=pkilab,luna,ct,file,tlsscan,entra,keyvault,awscloud,gcpcloud,detections,digicert,sectigo \
     C360_LUNA_CLIENT=/opt/luna ChrystokiConfigurationPath=/opt/luna C360_LUNA_PIN_FILE=/run/secrets/luna_co_pin \
-    F360_CLIENT_SECRET_FILE=/run/secrets/f360_client_secret \
+    F360_CLIENT_SECRET_FILE=/run/secrets/f360_client_secret C360_AWS_KEY_FILE=/run/secrets/aws_collector C360_GCP_KEY_FILE=/run/secrets/gcp_collector \
+    C360_DIGICERT_API_KEY_FILE=/run/secrets/digicert_api_key C360_SECTIGO_SECRET_FILE=/run/secrets/sectigo_secret \
     POSHACME_HOME=/data/posh-acme C360_TLS_DIR=/run/c360-tls C360_HTTPS_PORT=3443
 WORKDIR /app
 # vendor/ holds the shared tenant collector (@sectechtalk/f360-collector, a release .tgz from its own repo): copied

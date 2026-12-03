@@ -1,3 +1,9 @@
 # False positives reviewed by hand (approved by the repo owner 2026-11-15). Format: <commit>:<file>:<rule>:<line> (gitleaks fingerprint).
 # nav-sections.js: NAV_COLLAPSE_KEY holds the localStorage key name 'e360.nav.collapsed', not a credential.
 dc2f8e47618e4a00ab665990b58ff6f25e42973b:public/nav-sections.js:generic-api-key:3
+# vendorca.test.mjs: KEY was a made-up DigiCert API key used only by the unit tests (replaced with 'not-a-real-key').
+4be31cbb27b8b4a56de1abe365cc864fee652cb0:tests/vendorca.test.mjs:generic-api-key:15
+# Connect-C360Aws.ps1: 'c360-proof-of-deny' was a made-up secret name used to prove the collector key is denied GetSecretValue, not a credential (approved by the repo owner 2026-11-27, PR #69; the line now uses a variable).
+30b88c2451074612c2a8bac887b85f6a4e7957dc:tools/Connect-C360Aws.ps1:generic-api-key:179
+# favorites.js: FAV_KEY holds the localStorage key name 'c360.favorites', not a credential (PR #75; the line now carries gitleaks:allow).
+c33cab5fde479c31d5d4b5ece7b8020e2f6dc1ee:public/favorites.js:generic-api-key:5

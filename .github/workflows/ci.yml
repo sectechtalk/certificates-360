@@ -1,10 +1,14 @@
-# CI for c360, copied from Entity 360 (e360): syntax check + unit tests, PowerShell parse on Windows, secret scan.
-# Read-only: it never touches the Docker host, the HSM or a CA.
+# CI for c360: syntax check + unit tests, PowerShell parse on Windows, secret scan.
+# Read-only: it never touches the HSM or a CA, and never the live c360 container.
+# Each runs-on names the runner label; a "# public:" note after it is the GitHub-hosted label to use instead.
 name: ci
 on:
   pull_request:
   push:
     branches: [main]
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
   pull-requests: read
@@ -40,9 +44,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # gitleaks-action downloads to a fixed /tmp/gitleaks.tmp and refuses to overwrite it; a self-hosted runner keeps
+      # /tmp between jobs, so clear the previous job's copy first.
+      - name: Clear the previous gitleaks download
+        run: rm -f /tmp/gitleaks.tmp
       - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The scan result is in the job log; the SARIF artifact upload fails on a runner whose HOME is outside the workspace.
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
   # The public-export scrub gate (tools/Export-C360Public.ps1, dry run on this checkout): no lab host names, private
   # addresses, e-mail addresses, GUIDs or keys may reach the public repo. The script and its deny list stay private,
   # so this job runs only in the private repo.
@@ -55,22 +65,35 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File tools/Export-C360Public.ps1 -SourceDir .
   # A fresh clone must start with fictional data and no secrets, no HSM and no .env (compose.demo.yaml).
+  # Own project name, container name, image tag and host port per run, so it can never replace or clash with a live
+  # c360 on the same Docker host; the checks run inside the demo container.
   demo:
     runs-on: ubuntu-latest
+    env:
+      COMPOSE_PROJECT_NAME: c360ci-demo-${{ github.run_id }}
+      C360_DEMO_NAME: c360ci-demo-${{ github.run_id }}
+      C360_DEMO_IMAGE: c360ci-demo:${{ github.run_id }}
+      C360_DEMO_PORT: "13360"
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7 # the check below parses JSON with node on the runner
+        with:
+          node-version: 22
       - name: Start the demo container
         run: docker compose -f compose.demo.yaml up -d --build
       - name: Check it answers with the demo data
         run: |
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:3360/api/health >/dev/null 2>&1 && break; sleep 2; done
-          curl -fsS http://127.0.0.1:3360/api/health | grep -q '"hostName":"HOST01"'
-          n=$(curl -fsS http://127.0.0.1:3360/api/inventory | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).certificates.length))')
+          get() { docker compose -f compose.demo.yaml exec -T c360-demo node -e "fetch('http://127.0.0.1:3360$1').then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(e=>{console.error(e);process.exit(1)})"; }
+          for i in $(seq 1 60); do get /api/health >/dev/null 2>&1 && break; sleep 2; done
+          get /api/health | grep -q '"hostName":"HOST01"'
+          n=$(get /api/inventory | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).certificates.length))')
           echo "certificates: $n"; test "$n" -gt 5
-          curl -fsS http://127.0.0.1:3360/ | grep -q 'Certificates 360'
+          get / | grep -q 'Certificates 360'
       - name: Container log
         if: always()
         run: docker compose -f compose.demo.yaml logs --tail 50
       - name: Stop
         if: always()
-        run: docker compose -f compose.demo.yaml down
+        run: |
+          docker compose -f compose.demo.yaml down --volumes
+          docker image rm "$C360_DEMO_IMAGE" >/dev/null 2>&1 || true

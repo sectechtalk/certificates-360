@@ -16,8 +16,8 @@ export const EXPIRING_DAYS = 30;
 
 // Issuing providers: sources that read a CA's own records (what the CA says it issued).
 // Allocation sources: places where a certificate is actually installed or stored.
-export const ISSUER_SOURCES = { adcs: 'AD CS', ejbca: 'EJBCA', ct: 'Public CA (CT logs)', openbao: 'OpenBao', aws: 'AWS Private CA' };
-export const ALLOCATION_SOURCES = ['windows', 'file', 'endpoint', 'tlsscan', 'kubernetes', 'azure', 'luna', 'renewal'];
+export const ISSUER_SOURCES = { adcs: 'AD CS', ejbca: 'EJBCA', ct: 'Public CA (CT logs)', openbao: 'OpenBao', aws: 'AWS Private CA', digicert: 'DigiCert', sectigo: 'Sectigo' };
+export const ALLOCATION_SOURCES = ['windows', 'file', 'endpoint', 'tlsscan', 'kubernetes', 'azure', 'luna', 'renewal', 'awscloud', 'gcpcloud'];
 
 // Certificates Windows and Intune issue and renew by themselves (device registration, MDM enrollment, Azure AD P2P).
 // Their keys may sit in the TPM, but nobody requests or renews them by hand, so the dashboard hides them by default.
@@ -34,6 +34,9 @@ export function providerOf(cert) {
   // Staging certificates are test issuances (untrusted "(STAGING)" issuers): label them so they don't count as real ones.
   if (/\(STAGING\)/i.test(cert.issuer || '')) return "Let's Encrypt (staging)";
   if (/O=Let's Encrypt/i.test(cert.issuer || '')) return "Let's Encrypt";
+  // Certificates AWS Certificate Manager and Google issue (public ACM certificates, Google-managed certificates).
+  if (/(^|, )O=Amazon(, |$)/.test(cert.issuer || '')) return 'Amazon (ACM)';
+  if (/O=Google Trust Services/i.test(cert.issuer || '')) return 'Google Trust Services';
   const issuerSrc = cert.observations.map(o => o.collector).find(c => c in ISSUER_SOURCES);
   return issuerSrc ? ISSUER_SOURCES[issuerSrc] : null;
 }
@@ -69,6 +72,8 @@ export function renewalOf(cert) {
   if (cert.platform) return 'Windows (automatic)';
   if (/^Let's Encrypt/.test(cert.provider || '') && cert.observations.some(o => o.collector === 'file')) return 'ACME (Posh-ACME)';
   if (/^Let's Encrypt/.test(cert.provider || '')) return 'ACME';
+  if (cert.provider === 'Amazon (ACM)' && cert.observations.some(o => o.collector === 'awscloud')) return 'ACM (automatic)';
+  if (cert.provider === 'Google Trust Services' && cert.observations.some(o => o.collector === 'gcpcloud')) return 'Google-managed (automatic)';
   return 'Manual';
 }
 // ---- Shadow certificates ----
@@ -267,6 +272,7 @@ export function buildInventory(allEnvelopes, now = new Date(), { expectedIssuers
       ...(Array.isArray(e.credentials) ? { credentials: e.credentials.length, sample: e.sample === true } : {}),
       ...(Array.isArray(e.secrets) ? { secrets: e.secrets.length } : {}),
       ...(e.adcs && typeof e.adcs === 'object' ? { templates: Array.isArray(e.adcs.templates) ? e.adcs.templates.length : 0 } : {}),
+      ...(e.vendor && typeof e.vendor === 'object' ? { liveTested: e.vendor.liveTested === true } : {}),
       ...(e.scope ? { scope: e.scope } : {}) });
   }
 

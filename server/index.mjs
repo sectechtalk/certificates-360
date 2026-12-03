@@ -23,6 +23,7 @@ import { adcsEvidence, adcsEvidenceCsv } from './adcs.mjs';
 import { createAdcsTargets } from './adcs-targets.mjs';
 import { createAdcsTracker, evidenceFiles, auditReportHtml, zip } from './adcs-tracker.mjs';
 import { createDetectionStore, cleanDetections, inventoryHits, detectionsView } from './detections.mjs';
+import { createRiskStore, certificateRisks, adcsRisks, detectionRisks, riskView, riskEvidenceFiles } from './risk.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
@@ -94,7 +95,7 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
   renewals = createRenewalStore(csrDir, { inboxDir, now }), agents = createAgentStore(csrDir, { now }), renewalConfig = () => siteConfig().renewal || {}, discoveryConfig = () => discoverySettings(siteConfig()),
   auth = createAuth({ config: authConfig(), fetchImpl, port, hostKey: () => hostToolsKey(csrDir) }),
   adcsDir = proofsDir, adcsTargets = createAdcsTargets(adcsDir, { now }), adcsTracker = createAdcsTracker(adcsDir, { now }),
-  detectionStore = createDetectionStore(proofsDir, { now }),
+  detectionStore = createDetectionStore(proofsDir, { now }), riskStore = createRiskStore(proofsDir, { now }),
   readOnly = process.env.C360_READONLY === '1' } = {}) {
   const app = express();
   app.locals.auth = auth;
@@ -125,8 +126,24 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
     // A new AD CS audit updates the findings tracker (new items, items fixed = gone from a newer audit, today's trend point).
     if (inv.adcs) adcsTracker.sync(inv.adcs, adcsOwners(inv.adcs));
     detectionStore.sync([...(detections?.hits || []), ...inventoryHits(inv, now(), { e1Running })]);
+    syncRisk(cache.value);
     return cache.value;
   }
+  // Risk trend (server/risk.mjs): today's point and the certificate items, from the inventory, the AD CS tracker and the
+  // Detections triage state. Cheap when nothing changed; run on every inventory rebuild and every Risk trend request.
+  function syncRisk({ inv, detections }) {
+    const alerts = detectionsView({ collected: detections, store: detectionStore, now: now() }).alerts;
+    const tracker = adcsTracker.view();
+    const input = { certRisks: certificateRisks(inv), others: [...adcsRisks(tracker), ...detectionRisks(alerts)], inventorySeen: inv.certificates.length > 0 };
+    riskStore.sync(input);
+    return { input, tracker, alerts };
+  }
+  async function riskNow() {
+    const built = await inventory();
+    const { input, tracker } = syncRisk(built);
+    return riskView(riskStore.state(), { adcs: input.others.filter(i => i.area === 'AD CS'), detections: input.others.filter(i => i.area === 'Detections'), adcsTrend: tracker.trend, now: now() });
+  }
+  app.locals.inventory = inventory;
   app.disable('x-powered-by');
   // Host / Origin / custom-header guard: runs before every route except the CSP report collector.
   app.use(requestGuard({ allowedHosts: () => configuredHosts({ serverUrl: renewalConfig().serverUrl, publicUrl: auth.config.publicUrl }) }));
@@ -221,6 +238,21 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
       const { files } = evidenceFiles(inv.adcs, tracker, { now: now() });
       res.type('application/zip').attachment(`adcs-audit-pack-${now().toISOString().slice(0, 10)}.zip`).send(zip(files, now()));
     } catch (err) { next(err); }
+  });
+
+  // ---- Risk trend across c360 (server/risk.mjs): register, daily trend, time to closure, SOC 2 report and evidence pack ----
+  app.get('/api/risk/trend', async (req, res, next) => {
+    try { res.json(await riskNow()); } catch (err) { next(err); }
+  });
+  app.get('/api/risk/report.html', async (req, res, next) => {
+    try {
+      const files = riskEvidenceFiles(await riskNow());
+      res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'");
+      res.type('html').send(files.find(f => f.name === 'report.html').body);
+    } catch (err) { next(err); }
+  });
+  app.get('/api/risk/evidence-pack.zip', async (req, res, next) => {
+    try { res.type('application/zip').attachment(`risk-trend-pack-${now().toISOString().slice(0, 10)}.zip`).send(zip(riskEvidenceFiles(await riskNow()), now())); } catch (err) { next(err); }
   });
 
   // ---- Detections (server/detections.mjs): alerts from hunting rules, triage and suppressions. Read-only towards
@@ -386,6 +418,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   scheduler.start();
   hostToolsKey(csrDir);   // make data/csr/host-tools.key now, so the host tools find it before the first request
   const app = createApp({ scheduler });
+  // Rebuild hourly even when nobody has the page open, so the AD CS tracker and the risk trend get a point every day.
+  const tick = () => app.locals.inventory().catch(err => console.log(`c360: inventory rebuild failed: ${err.message}`));
+  setTimeout(tick, 30_000).unref();
+  setInterval(tick, 3600_000).unref();
   const shown = host === '127.0.0.1' ? 'localhost' : host;
   app.listen(port, host, () => console.log(`c360 on http://${shown}:${port}  (inbox: ${inbox})`));
   // HTTPS as well when a certificate and key are mounted (PEM files in C360_TLS_DIR: cert.pem with the chain, key.pem).
