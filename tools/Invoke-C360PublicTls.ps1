@@ -29,7 +29,7 @@
        on each app's resource group.
     2. GoDaddy DNS: CNAME <host> -> the app's Azure name and TXT asuid.<host> = the environment's verification ID.
        It refuses to overwrite a CNAME that points somewhere else. Leftover _acme-challenge TXT records are deleted.
-    3. Let's Encrypt production certificate (EC P-256) via Posh-ACME + GoDaddy; upload; bind; old copies removed.
+    3. Let's Encrypt production certificate (EC P-384) via Posh-ACME + GoDaddy; upload; bind; old copies removed.
     4. Entra sign-in: app registrations whose redirect URIs use the app's Azure name get the same URIs on the new
        host name added (the old ones stay), so sign-in keeps working on both names.
     5. Scheduled task "c360 public TLS renewal" (daily 03:17, runs -Renew as you). Settings saved in
@@ -344,6 +344,9 @@ if ($Apply) {
 }
 
 # ---------------- Let's Encrypt (Posh-ACME) ----------------
+# EC P-384 (CNSA 1.0, NSA PP-26-4956). An order made with another key type moves to P-384 at its next renewal:
+# Set-PAOrder cannot change the key type, so a due renewal of such an order is a new order with the same name.
+$LeKeyLength = 'ec-384'
 Set-PAServer LE_PROD
 $acct = Get-PAAccount
 if ($acct) { Pass "Let's Encrypt account $($acct.id) ($($acct.status))" }
@@ -355,15 +358,20 @@ function Get-Issued($h) { try { Get-PACertificate -MainDomain $h -ErrorAction St
 foreach ($t in $targets | Where-Object { $_.appId }) {
     $order = try { Get-PAOrder -MainDomain $t.host -ErrorAction Stop } catch { $null }
     $cert = Get-Issued $t.host
+    if ($order -and $order.KeyLength -ne $LeKeyLength) { Log "      $($t.host): order key is $($order.KeyLength); it moves to EC P-384 at its next renewal" }
     if ($cert) { Log "      $($t.host): Posh-ACME has a certificate to $($cert.NotAfter.ToString('yyyy-MM-dd')) (renewal from $(if ($order.RenewAfter) { ([datetime]$order.RenewAfter).ToString('yyyy-MM-dd') } else { '?' }))" }
     $canIssue = $Apply -or $Renew
-    if (-not $canIssue) { if (-not $cert) { Plan "issue a Let's Encrypt certificate for $($t.host) (DNS-01 via GoDaddy, EC P-256)" }; $t.cert = $cert; continue }
+    if (-not $canIssue) { if (-not $cert) { Plan "issue a Let's Encrypt certificate for $($t.host) (DNS-01 via GoDaddy, EC P-384)" }; $t.cert = $cert; continue }
     if ($t.blocked -or -not $t.cnameOk) { $t.cert = $cert; continue }
     try {
         if (-not $order -or -not $cert) {
             Log "      $($t.host): requesting a certificate from Let's Encrypt (DNS check takes 1-3 minutes)..."
-            $cert = New-PACertificate $t.host -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength 'ec-256' -Force -Verbose:$false
+            $cert = New-PACertificate $t.host -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength $LeKeyLength -Force -Verbose:$false
             Did "$($t.host): issued, expires $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+        } elseif ($order.KeyLength -ne $LeKeyLength -and ($Force -or -not $order.RenewAfter -or (Get-Date) -ge [datetime]$order.RenewAfter)) {
+            Log "      $($t.host): renewal due, key is $($order.KeyLength): new order on EC P-384 (DNS check takes 1-3 minutes)..."
+            $cert = New-PACertificate $t.host -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength $LeKeyLength -Force -Verbose:$false
+            Did "$($t.host): renewed on EC P-384, expires $($cert.NotAfter.ToString('yyyy-MM-dd'))"
         } else {
             Set-PAOrder -MainDomain $t.host -Plugin $gdPlugin -PluginArgs $gdPluginArgs | Out-Null   # current token / plugin
             $new = Submit-Renewal -MainDomain $t.host -Force:$Force -WarningAction SilentlyContinue

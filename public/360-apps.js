@@ -6,4 +6,5 @@ export const APPS_360 = [
   { id: 'hm-360', name: 'HeatMap 360', about: 'Health, updates and exposure', url: '' },
   { id: 'f-360', name: 'Federation 360', about: 'SAML, OIDC and OAuth', url: '' },
   { id: 'c-360', name: 'Certificates 360', about: 'Certificates', url: '' },
+  { id: 'ex-360', name: 'Exchange 360', about: 'Exchange Online mail flow', url: '' },
 ];

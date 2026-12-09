@@ -292,6 +292,19 @@ test('the collector reads the CA database, CA health and the PKI certificates, a
   assert.match(ps, /-ArgumentList \$opt/);
 });
 
+// AD CS URLs carry the CA name with its spaces, and Windows shows them as "URL=<plain> (<encoded>)". Cutting at the first
+// space checked ".../pki/SEC" and reported every CDP and AIA of such a CA as 404.
+test('collector: CDP and AIA addresses with spaces are read whole, encoded form preferred', () => {
+  const ps = readFileSync(new URL('../tools/Invoke-C360AdcsAudit.ps1', import.meta.url), 'utf8');
+  const m = ps.match(/\$line -match '(URL=[^']+)'\) \{ \$list \+= @\{ url = \$\(if \(\$Matches\[2\]\) \{ \$Matches\[2\] \} else \{ \$Matches\[1\] \}\)/);
+  assert.ok(m, 'URL line parser');
+  const re = new RegExp(m[1]);
+  const pick = line => { const x = line.match(re); return x && (x[2] || x[1]); };
+  assert.equal(pick('URL=http://ca.example.test/pki/Example Root CA.crl (http://ca.example.test/pki/Example%20Root%20CA.crl)'), 'http://ca.example.test/pki/Example%20Root%20CA.crl');
+  assert.equal(pick('     URL=http://ca.example.test/pki/root.crl'), 'http://ca.example.test/pki/root.crl');
+  assert.equal(pick('URL=ldap:///CN=Example%20CA,CN=CDP?certificateRevocationList?base?objectClass=cRLDistributionPoint\r'), 'ldap:///CN=Example%20CA,CN=CDP?certificateRevocationList?base?objectClass=cRLDistributionPoint');
+});
+
 // Windows PowerShell 5.1 (inside the CA VM) reads "X::M((a) -replace 'p', '')" as two method arguments, so a -replace
 // passed straight to a .NET method must sit in its own brackets. A miss empties every issued-certificate row.
 test('collector: -replace passed to a .NET method is bracketed', () => {

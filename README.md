@@ -31,15 +31,28 @@ exists, written for someone who has just been handed certificate management. Eve
 button that waits on the server shows a spinner and its own wording ("Refreshing…"), cannot be pressed twice, and
 puts any error next to itself, and the status line at the top names what is running.
 
+**The left menu** has seven sections (New hire, Orientation, Inventory, Hardening, Detect and respond, Changes,
+Tests); press a section header to fold it away or open it again. Above them, the **360 app switcher** jumps to the
+other 360 apps (Entity 360, Remediation 360, HeatMap 360, Federation 360, Exchange 360) when their addresses are set in
+`public/360-apps.js`.
+
 **Favorites and hiding the menu:** press **Add to favorites** (the star next to the page title) to keep a page in the
 **Favorites** list at the top of the left menu; press it again to remove it. **Hide menu** in the top bar hides the left
 menu and shows your favorites as a row of links under the top bar; **Show menu** brings it back. Both are remembered in
 that browser (`public/favorites.js`).
 
-### New hire (start page)
-- What needs you today (expiring certificates, open revocation requests, BAD grades, shadow certificates, failing
+### New hire
+- **Start here** (the page c360 opens on): what c360 is, a first-hour walk through the pages that matter most, and what
+  each menu section is for.
+- **Project setup**: how c360 runs on the Docker host, the commands to update it and check that it is healthy, the
+  fictional-data demo, and what each part needs (Docker, sign-in, https, the Luna partition, collectors, tests).
+- **Feature requests**: opens the Remediation 360 ticket form with Certificates 360 already chosen, so anyone signed in
+  can ask for a change with their own sign-in (no extra role needed).
+
+### Orientation
+- **New hire guide**: what needs you today (expiring certificates, open revocation requests, BAD grades, shadow certificates, failing
   collectors, renewals waiting on you), each with a button to the page that shows the detail.
-- What the job is, how often to look at each part, and a plan for the first week, written from the live inventory.
+  What the job is, how often to look at each part, and a plan for the first week, written from the live inventory.
 
 ### Inventory
 - **Expiry**: every certificate from every collector, soonest first, in bands (7, 30, 60, 90 days), with how it renews
@@ -80,11 +93,14 @@ that browser (`public/favorites.js`).
   relay checklist per CA (HTTPS only, Extended Protection required, NTLM off, NTLMv1 refused, encrypted RPC requests).
   **Download SOC 2 evidence** exports every finding and check as JSON with a SHA-256 over the evidence, or as CSV.
   Data comes from `tools/Invoke-C360AdcsAudit.ps1` (see "AD CS hardening audit" below).
+  **Locksmith cross-check**: the same audit runs the free Locksmith tool inside the CA in Mode 2 (find and list only) and
+  the page lines its rows up against c360's findings: both agree, Locksmith only (look first), c360 only, or one tool
+  checks this.
 - **Issued certificates review**: every certificate each CA issued (valid, or expired in the last 30 days), read from the CA
   database view and flagged when it came from a risky template, names someone other than its requester, carries a SAN
   request attribute, was requested on behalf of someone else, is a logon certificate for a privileged account, or lacks
   the SID extension.
-- **CA hierarchy and health**: roots and issuing CAs per forest, CA certificate and CRL expiry, every CDP / AIA / OCSP
+- **CA hierarchy and health**: roots and issuing CAs per forest (every CA, also when one forest has two or more), CA certificate and CRL expiry, every CDP / AIA / OCSP
   address fetched from the CA, key storage provider, CA roles and role separation, CA and Windows audit settings.
 - **Findings and audit report**: one tracker for all AD CS findings (owner, exact fix, status, first seen, closed date
   set only when a newer audit no longer finds it), a daily trend chart, a printable SOC 2 report
@@ -97,6 +113,33 @@ that browser (`public/favorites.js`).
   change, items opened and closed per week, time to closure against fix-by targets (critical 7, high 30, medium 90,
   low 180 days), the age of open items, a printable SOC 2 report (`/api/risk/report.html`) and a hashed evidence pack
   (`/api/risk/evidence-pack.zip`). Read-only; state in `data/tests/risk-trend.json`.
+- **PQC readiness**: scores every certificate provider and TLS service against the NSA advisory PP-26-4956
+  "Immediate Actions to Push Toward Post-Quantum" (December 2026) and CNSA 2.0 / CNSA 1.0. Per provider: the key types
+  it can issue today, classical and post-quantum (ML-DSA, ML-KEM), from the vendor's documentation with source and date,
+  what it actually issued here by NSA class, and CA keys against the NSA root rule (RSA 3072 or P-384). Per endpoint
+  (provider APIs, AD CS web enrollment, the Luna DPoD service, every TLS sweep hit, the names on live public
+  certificates, plus `pqc.endpoints` in the
+  container config): a live check of TLS versions, cipher suites and key exchange groups, including the RFC 10024
+  hybrids (X25519MLKEM768, SecP384r1MLKEM1024) and ML-KEM-1024. The check only sends TLS ClientHellos (an empty
+  key_share forces a HelloRetryRequest naming the group, so no ML-KEM key is ever made), runs daily and on
+  "Run the PQC check now"; result in `data/tests/pqc-scan.json`. `C360_LUNA_SERVER` overrides the DPoD host name read
+  from `Chrystoki.conf`. The page also lists the Executive Order 14412 deadlines (2030-12-31 key establishment,
+  2031-12-31 signatures) and grades classical-only 256-bit curves (P-256, X25519, Ed25519) as Warn since the
+  2026-12-02 ONCD/NSA/CISA statement; ML-KEM hybrids keep their grade.
+- **Post-quantum AD CS checks** (in CA health, from the same AD CS audit run): for an ML-DSA CA, the Windows build
+  (Windows Server 2025 with KB5087539 or later), ML-DSA-87, hash NoHash, two tiers under an ML-DSA root, and that it
+  publishes ML-DSA templates only; for each ML-DSA template, Microsoft's rules (Purpose Signature, no Key Encipherment
+  or Key Agreement, no EFS or Secure Email EKU, template version 3+, ML-DSA-87, NoHash). A classical CA that publishes
+  an ML-DSA template is flagged too. A software key on an ML-DSA CA is a note, not a finding, because Microsoft
+  documents only the Software Key Storage Provider for ML-DSA.
+- **PQC readiness: safe TLS cipher suites and key exchange groups**: every suite and group that IANA, Mozilla (6.0),
+  NIST SP 800-52r2, BSI TR-02102-2 (2026-01) or NSA CNSA still recommend, with each source's verdict as a column and a
+  0-100 safety score averaged from them (plus the SSL Labs cipher strength score for suites). Data and scoring in
+  `public/ciphers.js`. The Certificate providers table filters on single key types and algorithms.
+- **Why not convert a CA to PQC**: why an existing RSA or ECDSA AD CS CA cannot be switched to ML-DSA (no in-place
+  migration, Windows Server 2025 with KB5087539 or later, an ML-DSA root for the whole chain, client support, signature-only
+  templates), the options, and the plan: a new ML-DSA hierarchy next to the classical one. Lists every CA read from AD CS
+  with its key and whether it is already post-quantum. Content in `public/pqcplan.js`.
 
 ### Detect and respond
 - **Detections**: hunting rules for certificate, private key and app credential abuse, each mapped to MITRE ATT&CK:
@@ -136,7 +179,8 @@ that browser (`public/favorites.js`).
 - **Revocations**: "Certificate Revocation" requests read from ServiceNow (one read-only GET), each matched to its
   certificate by serial number, with the blast radius (where it is installed, shared, other live certificates on the
   same key). After the CA revokes it, "Prove" downloads the CRL and asks the OCSP responder; "Copy evidence" gives
-  text for the ticket.
+  text for the ticket. ServiceNow is optional: `C360_SERVICENOW=off` in `.env` leaves it out of the host task and
+  removes the last ServiceNow result, so the page and the Collectors page show no stale error.
 - **Change requests**: new certificates are requested in a separate change tool (Remediation 360), which is not part
   of this repository. This page explains the hand-off.
 
@@ -176,11 +220,14 @@ that browser (`public/favorites.js`).
   package (`vendor/`, MIT). Certificate, CRL and OCSP parsing use Node's crypto plus a small DER reader
   (`server/pkix.mjs`).
 - **One container** (Debian, PowerShell 7, Posh-ACME, Thales Luna Linux client) runs the dashboard and, hourly, the
-  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra`, `keyvault`, `detections`, `digicert` and `sectigo`.
+  collectors `pkilab` (lab inventory bridge), `luna`, `ct`, `file`, `tlsscan`, `entra`, `keyvault`, `awscloud`,
+  `gcpcloud`, `detections`, `digicert` and `sectigo` (`C360_COLLECT_SOURCES` picks them). It also runs the daily PQC
+  TLS check and keeps the AD CS findings tracker and the risk register.
 - **Windows host**: scheduled tasks, because a Linux container can't see Windows stores or the host's vault.
   `c360 windows collector` (hourly) runs `windows` (certificate stores and TPM keys), `servicenow` (revocation
-  requests) and `secrets` (vault and secret-file names). `c360 host tests` (every minute) answers Windows test
-  requests through two folders. No listener, no remoting.
+  requests; leave it out with `C360_SERVICENOW=off` in `.env`) and `secrets` (vault and secret-file names). `c360 host tests` (every minute) answers Windows test
+  requests through two folders. `c360 AD CS audit` (every 15 minutes) audits each CA on the AD CS targets list once a
+day. No listener, no remoting.
 - **Target computers** for renewals run the renewal agent (or Defender Live Response runs it). They call c360 over
   HTTP; c360 never connects to them.
 - **Collectors write JSON envelopes** (`c360.envelope/1`) into an inbox folder. The server keeps the newest envelope
@@ -205,6 +252,7 @@ that browser (`public/favorites.js`).
 | `gcpcloud` | Google Cloud Certificate Manager and load balancer certificates, Secret Manager secret names (viewer roles) | no |
 | `digicert` | DigiCert CertCentral: certificates on issued and revoked orders (Services API, GET only; off until the vault holds `digicert-api-key`). Built from DigiCert's API docs, **not yet tested against a live account** | no |
 | `sectigo` | Sectigo Certificate Manager: issued, revoked and expired SSL certificates (SCM REST API, GET only; off until the vault holds `sectigo-secret`). Built from Sectigo's API docs, **not yet tested against a live account** | no |
+| `adcsaudit` | AD CS templates, CA flags and permissions, PKI container ACLs, web enrollment, issued certificates, CA health (`tools/Invoke-C360AdcsAudit.ps1` on the Windows host, read-only) | no |
 | `detections` | Defender advanced hunting (KQL), the Entra audit log, AWS CloudTrail and Google Cloud audit logs for certificate, key and credential abuse (read-only) | no |
 
 ## Security model
@@ -298,8 +346,8 @@ browser that opens it is sent to `C360_PUBLIC_URL`, and the session cookie never
 
 The simplest trusted certificate for that is Let's Encrypt on a name in your own DNS zone that points at the Docker
 host's LAN address. `tools/Invoke-C360LanTls.ps1` does it in one go (GoDaddy DNS API, DNS-01, so c360 is never
-reachable from the internet): A record, certificate, `cert.pem`/`key.pem` in `C360_TLS_DIR`, and a daily renewal
-task. c360 starts https within a minute of the certificate arriving and loads renewed certificates without a restart.
+reachable from the internet): A record, certificate (EC P-384, the CNSA 1.0 curve), `cert.pem`/`key.pem` in
+`C360_TLS_DIR`, and a daily renewal task. c360 starts https within a minute of the certificate arriving and loads renewed certificates without a restart.
 ```powershell
 pwsh -File .\tools\Invoke-C360LanTls.ps1 -HostName c360.example.com -Address 192.0.2.10           # checks only
 pwsh -File .\tools\Invoke-C360LanTls.ps1 -HostName c360.example.com -Address 192.0.2.10 -Apply    # DNS, certificate, task
@@ -353,7 +401,7 @@ docker exec -it c360 pwsh /app/tools/New-C360LetsEncryptCert.ps1 -CsrPath /data/
 
 ### Let's Encrypt for public web apps on Azure Container Apps
 `tools/Invoke-C360PublicTls.ps1` runs on the Docker host and gives each public app a Let's Encrypt certificate that
-renews itself: DNS-01 through the GoDaddy DNS API (Posh-ACME), PFX uploaded to the Container Apps environment and
+renews itself: an EC P-384 key, DNS-01 through the GoDaddy DNS API (Posh-ACME), PFX uploaded to the Container Apps environment and
 bound to the host name, then a daily scheduled task renews, rebinds and removes the old copy. GoDaddy access is a Classic key/secret by default (stored with its date, warned after a
 year), or with `-UsePat` a Personal Access Token limited to `domains.domain:read` and `domains.dns:update` (Posh-ACME
 4.34+ `GoDaddyV3` plugin), stored with its expiry date so the Secrets page shows when to replace it. The certificates land in
@@ -365,6 +413,11 @@ pwsh -File .\tools\Invoke-C360PublicTls.ps1 -Hosts 'app.example.com=my-container
 pwsh -File .\tools\Invoke-C360PublicTls.ps1 -Hosts 'app.example.com=my-container-app' -Apply   # DNS, certificate, bind, task
 pwsh -File .\tools\Invoke-C360PublicTls.ps1 -CheckOnly                                         # later: PASS/FAIL only
 ```
+**EC P-384 for every Let's Encrypt certificate** (both scripts, CNSA 1.0 and NSA PP-26-4956): new orders use
+`ec-384`. An order made earlier on another key type (for example EC P-256) moves to P-384 at its next due renewal;
+Posh-ACME cannot change an order's key type, so that renewal is a new order under the same name. `-Force` switches it
+now. Until then the script logs "order key is ec-256; it moves to EC P-384 at its next renewal".
+
 An app that is not deployed to Azure yet is reported as SKIP; `host.name=hold` keeps a name on the list without
 publishing anything (for an app that has no sign-in yet). Run `-Apply` again when either changes.
 
@@ -390,7 +443,7 @@ or `New-C360LetsEncryptCert.ps1` in the container for Let's Encrypt.
 On the Docker host, in PowerShell 7 as administrator, from the c360 folder:
 ```powershell
 pwsh -File .\tools\Invoke-C360AdcsAudit.ps1            # one audit now, into data\inbox\adcsaudit-<COMPUTER>.json
-pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install   # plus a daily scheduled task "c360 AD CS audit" (04:23)
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install   # plus the task "c360 AD CS audit": every 15 min, each CA once a day after 04:23
 ```
 When the CA runs as a Hyper-V VM on the Docker host (`C360_CA_VM`, `C360_CA_ADMIN_USER`, `C360_CA_ADMIN_SECRET` in
 `.env`, the same login the AD CS renewal submit uses), it reads inside the VM over PowerShell Direct: certificate
@@ -398,10 +451,27 @@ templates, enrollment services and PKI container permissions from Active Directo
 interface flags and permissions from its registry, and the web enrollment settings from IIS (`appcmd list`). It changes
 nothing. On a domain-joined CA server, `-Local` runs the same reads there.
 
+Locksmith cross-check: fetch the pinned Locksmith script once (it lands in `data\tools\Invoke-Locksmith.ps1`, SHA-256
+checked against the value in the script, and is checked again on every run):
+```powershell
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -GetLocksmith
+```
+Each audit then passes it to the CA as text and runs it from memory with `-Mode 2 -Scans All` into a temp folder that
+is deleted afterwards; nothing is installed on the CA. Locksmith's fix mode (Mode 4) is never used. Locksmith needs the
+ActiveDirectory PowerShell module on the CA (RSAT-AD-PowerShell; it is there on a CA that is also a domain controller).
+When it is missing, c360 skips Locksmith and says so on the page; it never installs RSAT. `-NoLocksmith` skips it for
+one run. To move to a newer Locksmith, read its diff, then change `$LocksmithCommit` and `$LocksmithSha256` together.
+
 More forests: list other CA VMs on the same Docker host in `.env` as `C360_ADCS_TARGETS=CA02=ca02-admin` (VM=secret
 pairs, comma separated; the secret in the same vault is a PSCredential, or a password for `C360_CA_ADMIN_USER`). Each
 CA writes its own `adcsaudit-<COMPUTER>-<VM>.json`, the daily task audits them all, and the page shows every forest
 side by side (Forest column, per-forest audit time, one SOC 2 evidence file covering all of them).
+
+Two or more CAs in one forest: c360 keeps the newest audit per CA server, not per forest, so a second enterprise CA no
+longer replaces the first. Forest-wide findings, templates and controls show once; CA health and the issued
+certificates review stay per CA, and PQC readiness lists one AD CS row per CA. CDP and AIA addresses that contain the
+CA name with spaces are read whole (Windows' encoded form), so their CRL and AIA checks fetch the right address.
+Signature algorithms Windows has no friendly name for show by OID, and ML-DSA OIDs show as ML-DSA-44, -65 or -87.
 
 ### AWS and Google Cloud (read-only, $0)
 On the Docker host, in PowerShell 7, from the c360 folder. Each script signs you in once in the browser, creates one
@@ -422,6 +492,9 @@ pwsh -File .\tools\Connect-C360Aws.ps1 -Check    # PASS/FAIL lines; the same -Ch
 - **Cost**: ACM, CloudTrail event history, Certificate Manager, Secret Manager listing and Cloud Logging reads are
   free; KMS calls stay inside the KMS free tier. Secrets Manager bills list calls at $0.05 per 10,000; c360 re-reads
   the cloud inventories every `C360_CLOUD_INVENTORY_MINUTES` (default 360), about 120 calls a month per region.
+- **AWS Free plan**: the account sits in an AWS organization whose service control policy turns some services off
+  (Secrets Manager among them). No IAM policy can allow those, so the script and the collector skip them and say so
+  (`aws.blocked` in the envelope; Detections rules A1-A5 show off if CloudTrail is one of them) instead of failing.
 - Rotate a key with `-NewKey` (the Secrets page shows that command next to `aws-c360-collector` and
   `gcp-c360-collector`).
 
@@ -455,16 +528,20 @@ Sectigo collectors against recorded-shape API responses, the troubleshooting map
 the read-only public demo, the page guides, and that every button uses the busy feedback (`tests/busy.test.mjs`).
 
 ## Status and roadmap
-- Live: New hire, Expiry, Posture, Issued, HSM, Allocations, Discovery (CT shadow certificates and TLS sweep), Secrets,
+- Live: Start here, Project setup, Feature requests, New hire guide, Expiry, Posture, Issued, HSM, Allocations, Discovery (CT shadow certificates and TLS sweep), Secrets,
   Collectors, Renewals (agent, Defender Live Response, manual), Revocations (read-only ServiceNow), Certificate and
   Issuer tests, Troubleshooting, AD CS hardening (ESC paths, KB5005413, SOC 2 evidence), issued certificates review,
-  CA hierarchy and health, findings tracker and SOC 2 report, AD CS targets, Detections (Defender, Entra, CloudTrail,
-  Google Cloud audit logs, MITRE ATT&CK), AWS and Google Cloud collectors, Run collectors now, Windows host runner,
-  "About this page" guides, busy feedback on every button.
+  CA hierarchy and health (several forests, several CAs per forest), findings tracker and SOC 2 report, AD CS
+  targets, Locksmith cross-check (Mode 2, read-only), Risk trend, PQC readiness (providers and TLS services against
+  NSA PP-26-4956 and CNSA 2.0, safe cipher suites, EO 14412 deadlines), post-quantum AD CS checks (ML-DSA CA build and
+  template rules), Why not convert a CA to PQC, Detections (Defender, Entra, CloudTrail, Google Cloud audit logs, MITRE
+  ATT&CK), AWS and Google Cloud collectors (services the AWS Free plan turns off are skipped), Run collectors now,
+  Windows host runner, "About this page" guides, busy feedback on every button, favorites, a menu you can hide and
+  fold, the 360 app switcher.
 - Built, not yet tested against a live account: DigiCert CertCentral and Sectigo Certificate Manager collectors.
 - Live: Entra ID sign-in with MFA (on by default, fail closed); https on the LAN with a Let's Encrypt certificate that
   renews and reloads by itself; Let's Encrypt from the container; Let's Encrypt for public Azure Container Apps with
-  automatic renewal.
+  automatic renewal; both Let's Encrypt tasks issue and renew on EC P-384.
 - Public demo site: a read-only static build on GitHub Pages with fictional data (see "Public demo site" above).
 - Next: native read-only collectors for AD CS, orphan TPM keys (no certificate), Luna public-key export so HSM keys
   link without hints.

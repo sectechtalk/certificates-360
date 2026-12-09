@@ -4,9 +4,11 @@
 # Only the Windows certificate stores / TPM stay on each PC (collectors/sources/windows.ps1), by necessity.
 FROM node:22-bookworm-slim
 
-ARG PWSH_VERSION=7.4.6
+# PowerShell 7.6 is the current LTS (7.4 support ended Nov 2026); newer patch releases carry .NET security fixes.
+ARG PWSH_VERSION=7.6.10
 ARG POSHACME_MIN_VERSION=4.24.0
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates curl libicu72 libssl3 tini \
  && curl -fsSL -o /tmp/pwsh.tgz "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz" \
  && mkdir -p /opt/microsoft/powershell && tar -xzf /tmp/pwsh.tgz -C /opt/microsoft/powershell \
@@ -22,10 +24,13 @@ ENV NODE_ENV=production PORT=3360 C360_BIND=0.0.0.0 C360_INBOX=/data/inbox C360_
     POSHACME_HOME=/data/posh-acme C360_TLS_DIR=/run/c360-tls C360_HTTPS_PORT=3443
 WORKDIR /app
 # vendor/ holds the shared tenant collector (@sectechtalk/f360-collector, a release .tgz from its own repo): copied
-# before npm ci so the build needs no GitHub token and no package registry. Its source is never copied into c-360.
+# before npm ci so the build needs no GitHub token and no package registry. Its source is never copied into c360.
 COPY package.json package-lock.json ./
 COPY vendor ./vendor
-RUN npm ci --omit=dev && npm cache clean --force
+# npm, npx and corepack are removed after install: the app never calls them, and the npm CLI carries its own
+# vulnerable packages (CodeScanner 360 / Grype).
+RUN npm ci --omit=dev && npm cache clean --force \
+ && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 COPY server ./server
 COPY public ./public
 COPY collectors ./collectors

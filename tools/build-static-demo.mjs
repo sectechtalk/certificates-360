@@ -30,8 +30,17 @@ export async function buildStaticDemo(outDir) {
   mkdirSync(tests, { recursive: true });
   writeFileSync(path.join(tests, 'adcs-targets.json'), JSON.stringify({ targets: [{ id: 'ca01', name: 'Contoso Issuing CA 01', connect: 'hyperv', vm: 'CA01', secret: 'contoso-ca-admin', owner: 'Contoso PKI team', enabled: true, addedAt: new Date().toISOString(), addedBy: 'demo' }] }));
   writeFileSync(path.join(tests, 'adcs-targets.state.json'), JSON.stringify({ ca01: { lastRunAt: new Date().toISOString(), ok: true, forest: 'contoso.example', message: 'ok', ranOn: 'HOST01' } }));
+  // A fictional PQC check of three fictional services (real provider endpoints stay "Not checked" in the demo).
+  const at = new Date().toISOString();
+  const v13 = { 'TLS 1.0': false, 'TLS 1.1': false, 'TLS 1.2': true, 'TLS 1.3': true };
+  writeFileSync(path.join(tests, 'pqc-scan.json'), JSON.stringify({ at, results: {
+    'www.contoso.example:443': { target: 'www.contoso.example:443', reachable: true, versions: v13, groups: ['X25519MLKEM768', 'secp256r1', 'x25519'], suites13: ['TLS_AES_256_GCM_SHA384', 'TLS_AES_128_GCM_SHA256', 'TLS_CHACHA20_POLY1305_SHA256'], suites12: ['ECDHE-ECDSA-AES256-GCM-SHA384', 'ECDHE-ECDSA-AES128-GCM-SHA256'], certificate: { keyAlgorithm: 'EC P-256', subject: 'CN=www.contoso.example', issuer: 'CN=Contoso Public CA' }, checkedAt: at },
+    'vpn.contoso.example:443': { target: 'vpn.contoso.example:443', reachable: true, versions: v13, groups: ['SecP384r1MLKEM1024', 'secp384r1'], suites13: ['TLS_AES_256_GCM_SHA384'], suites12: ['ECDHE-ECDSA-AES256-GCM-SHA384'], certificate: { keyAlgorithm: 'EC P-384', subject: 'CN=vpn.contoso.example', issuer: 'CN=Contoso Issuing CA 01' }, checkedAt: at },
+    'legacy-app.contoso.example:8443': { target: 'legacy-app.contoso.example:8443', reachable: true, versions: { 'TLS 1.0': true, 'TLS 1.1': true, 'TLS 1.2': true, 'TLS 1.3': false }, groups: [], suites13: [], suites12: ['ECDHE-RSA-AES128-GCM-SHA256', 'RSA-AES128-SHA', 'RSA-3DES-EDE-CBC-SHA'], certificate: { keyAlgorithm: 'RSA 2048', subject: 'CN=legacy-app.contoso.example', issuer: 'CN=Contoso Issuing CA 01' }, checkedAt: at }
+  } }));
+  const pqcConfig = () => ({ endpoints: [{ host: 'www.contoso.example', port: 443, label: 'Public website' }, { host: 'vpn.contoso.example', port: 443, label: 'VPN portal' }, { host: 'legacy-app.contoso.example', port: 8443, label: 'Legacy app' }] });
   const app = createApp({ inboxDir: inbox, readOnly: true, proofsDir: tests, hostQueue: createHostQueue(tests),
-    renewals: createRenewalStore(csr, { inboxDir: inbox }), agents: createAgentStore(csr),
+    renewals: createRenewalStore(csr, { inboxDir: inbox }), agents: createAgentStore(csr), pqcConfig,
     fetchImpl: async () => { throw new Error('no network in the static demo build'); } });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -42,7 +51,7 @@ export async function buildStaticDemo(outDir) {
   };
   const files = new Map();
   try {
-    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts', '/api/adcs/evidence.json', '/api/adcs/evidence.csv', '/api/adcs/tracker', '/api/adcs/targets', '/api/adcs/report.html', '/api/adcs/evidence-pack.zip', '/api/detections', '/api/risk/trend', '/api/risk/report.html', '/api/risk/evidence-pack.zip']) files.set(p, await get(p));
+    for (const p of ['/auth/me', '/api/health', '/api/inventory', '/api/renewals', '/api/agents', '/api/collect', '/api/tests/scripts', '/api/adcs/evidence.json', '/api/adcs/evidence.csv', '/api/adcs/tracker', '/api/adcs/targets', '/api/adcs/report.html', '/api/adcs/evidence-pack.zip', '/api/detections', '/api/risk/trend', '/api/risk/report.html', '/api/risk/evidence-pack.zip', '/api/pqc']) files.set(p, await get(p));
     const inv = JSON.parse(files.get('/api/inventory'));
     for (const c of inv.certificates.filter(x => x.hasDer)) {
       const p = `/api/certificates/${encodeURIComponent(c.id)}/pem`;

@@ -17,7 +17,9 @@
               kms:GenerateDataKey* (so the key can never read a secret value or a private key, even if a broader
               policy is attached later)
     4. Makes an access key when the vault has none (or with -NewKey), stores it in vault secret aws-c360-collector
-       (never printed), proves it can list, then deletes the user's older keys.
+       (never printed), proves it can list, then deletes the user's older keys. A service the account's organization
+       turns off with a service control policy (the AWS Free plan does this to Secrets Manager) is skipped with a
+       note, and c360 skips it too. A rerun reuses the user and the key the vault already holds.
     5. Writes C360_AWS_REGIONS to .env, writes the Docker secret file (scripts\Initialize-C360Host.ps1 -Apply) and
        restarts c360 (docker compose up -d --build --force-recreate).
     6. Waits for the first AWS read (up to 3 minutes) and prints PASS/FAIL.
@@ -71,9 +73,12 @@ function Show-Checks {
     if (-not $e) { Fail "no AWS read yet ($Inbox\awscloud-$HostName.json). Press Run collectors now on the Collectors page, then run this check again." }
     elseif (@($e.errors).Count) { Fail "AWS read $($e.collectedAt) had problems: $(@($e.errors) -join ' | ')" }
     else { Pass "AWS read $($e.collectedAt): $(@($e.certificates).Count) certificates, $(@($e.secrets).Count) secret and key names in $(@($e.aws.regions) -join ', ')" }
+    if ($e -and @($e.aws.blocked).Count) { Say "NOTE  skipped, turned off for this AWS account by an organization service control policy (AWS Free plan): $(@($e.aws.blocked) -join ', ')" Yellow }
     $d = Read-Envelope 'detections'
     $runs = @($d.detections.runs | Where-Object { $_.ruleId -like 'A*' })
-    if ($runs.Count -and -not @($runs | Where-Object state -ne 'ok').Count) { Pass "Detections: AWS rules A1-A5 running (last run $($d.collectedAt))" }
+    $scp = @($runs | Where-Object { $_.state -eq 'off' -and "$($_.message)" -match 'service control policy' })
+    if ($runs.Count -and $scp.Count -eq $runs.Count) { Say 'NOTE  Detections: AWS rules A1-A5 are off because CloudTrail is turned off for this account by an organization service control policy (AWS Free plan)' Yellow }
+    elseif ($runs.Count -and -not @($runs | Where-Object state -ne 'ok').Count) { Pass "Detections: AWS rules A1-A5 running (last run $($d.collectedAt))" }
     elseif ($runs.Count) { Fail "Detections: AWS rules not all running: $(@($runs | Where-Object state -ne 'ok' | ForEach-Object { "$($_.ruleId) $($_.state)" }) -join ', '). $(@($runs.message | Where-Object { $_ }) | Select-Object -First 1)" }
     else { Fail 'Detections: no AWS rule run yet. Press Run collectors now on the Collectors page, then run this check again.' }
     return -not $script:failed
@@ -172,14 +177,19 @@ if ($needKey) {
             Start-Sleep -Seconds 10
         }
         if (-not $ok) { throw "The new key does not work yet: $($r.error)" }
+        $blocked = @()
         foreach ($t in @(@('secretsmanager', 'list-secrets', '--max-results', '1'), @('kms', 'list-keys', '--limit', '1'), @('cloudtrail', 'lookup-events', '--max-results', '1'))) {
             $r = Invoke-Aws (@($t) + @('--region', $Regions[0])) -AllowFail -NoProfile
+            # An explicit deny in the organization's service control policy (the AWS Free plan turns some services
+            # off): no IAM policy can allow it, so c360 skips that service. Anything else is a real problem.
+            if ($r.failed -and $r.error -match 'service control policy') { $blocked += $t[0]; continue }
             if ($r.failed) { throw "The new key cannot run aws $($t[0]) $($t[1]): $($r.error)" }
         }
+        if ($blocked) { Say "        skipped (turned off for this account by an organization service control policy, for example the AWS Free plan): $($blocked -join ', ')" Yellow }
         $probe = 'c360-deny-probe'   # a secret name that need not exist: the explicit Deny answers first
         $r = Invoke-Aws @('secretsmanager', 'get-secret-value', '--secret-id', $probe, '--region', $Regions[0]) -AllowFail -NoProfile
-        if (-not $r.failed -or $r.error -notmatch 'AccessDenied') { Say "        note: expected AccessDenied for get-secret-value, got: $($r.error)" Yellow }
-        Say '        key works: lists ACM, Secrets Manager, KMS and CloudTrail; reading a secret value is denied' Green
+        if ($blocked -notcontains 'secretsmanager' -and (-not $r.failed -or $r.error -notmatch 'AccessDenied')) { Say "        note: expected AccessDenied for get-secret-value, got: $($r.error)" Yellow }
+        Say "        key works: lists $((@('ACM') + @(@{ secretsmanager = 'Secrets Manager'; kms = 'KMS'; cloudtrail = 'CloudTrail' }.GetEnumerator() | Where-Object { $_.Key -notin $blocked } | ForEach-Object Value | Sort-Object)) -join ', '); reading a secret value is denied" Green
     } finally { Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY -ErrorAction SilentlyContinue }
     $newId = (Get-SecretInfo -Vault $Vault -Name $SecretName).Metadata["accessKeyId"]
     foreach ($old in $keys | Where-Object { $_.AccessKeyId -ne $newId }) {

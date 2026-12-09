@@ -236,3 +236,23 @@ test('scheduled runs re-read the cloud inventories only every C360_CLOUD_INVENTO
   assert.equal(cloudInventoryDue(f, 'schedule', {}), true);
   assert.equal(cloudInventoryDue(f, 'schedule', { C360_CLOUD_INVENTORY_MINUTES: '600' }), false);
 });
+
+test('AWS Free plan: a service the organization\'s service control policy turns off is skipped and noted, not an error', async () => {
+  const scp = action => () => json({ __type: 'AccessDeniedException', message: `User: arn:aws:iam::${ACCOUNT}:user/c360/c360-collector is not authorized to perform: ${action} with an explicit deny in a service control policy: arn:aws:organizations::${ACCOUNT}:policy/o-example/service_control_policy/p-example` }, 400);
+  const { fetchImpl } = fakeAws({
+    ListCertificates: () => json({ CertificateSummaryList: [] }),
+    ListSecrets: scp('secretsmanager:ListSecrets'),
+    ListKeys: () => json({ Keys: [], Truncated: false }),
+    LookupEvents: scp('cloudtrail:LookupEvents')
+  });
+  const e = await collectAws({ env: AWS_ENV, now: () => NOW, fetchImpl, sleep: async () => {} });
+  assert.deepEqual(e.errors, []);
+  assert.deepEqual(e.aws.blocked, ['Secrets Manager (us-west-2)']);
+  const t = await lookupCloudTrail({ env: AWS_ENV, now: () => NOW, fetchImpl, sleep: async () => {}, regional: ['DeleteSecret'] });
+  assert.equal(t.blocked, true); assert.equal(t.denied, false); assert.deepEqual(t.errors, []);
+  const d = await collectDetections({ env: AWS_ENV, now: () => NOW, fetchImpl, sleep: async () => {} });
+  const runs = d.detections.runs.filter(r => r.ruleId.startsWith('A'));
+  assert.equal(runs.length, 5);
+  assert.ok(runs.every(r => r.state === 'off' && /service control policy/.test(r.message)));
+  assert.ok(!d.errors.some(m => /CloudTrail/.test(m)));
+});

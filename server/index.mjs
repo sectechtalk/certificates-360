@@ -2,6 +2,7 @@
 // Sign-in (Entra ID with MFA, server/auth.mjs) is on by default and fails closed. HTTPS when a certificate is given.
 import express from 'express';
 import https from 'node:https';
+import tlsLib from 'node:tls';
 import { existsSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createAuth, authConfig } from './auth.mjs';
@@ -24,6 +25,7 @@ import { createAdcsTargets } from './adcs-targets.mjs';
 import { createAdcsTracker, evidenceFiles, auditReportHtml, zip } from './adcs-tracker.mjs';
 import { createDetectionStore, cleanDetections, inventoryHits, detectionsView } from './detections.mjs';
 import { createRiskStore, certificateRisks, adcsRisks, detectionRisks, riskView, riskEvidenceFiles } from './risk.mjs';
+import { createPqcStore, runPqcScan, pqcView, scanTargets } from './pqc.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const inbox = path.resolve(process.env.C360_INBOX || path.join(root, 'data', 'inbox'));
@@ -49,17 +51,23 @@ export function discoverySettings(cfg = {}) {
 
 // Reads cert.pem + key.pem and reloads them into a running https server when either file changes (renewal).
 // Polls file times instead of watching: file events do not cross a Docker Desktop bind mount reliably.
-export function createTlsReloader({ cert, key, read = f => readFileSync(f), stat = f => statSync(f), log = l => console.log(l) }) {
+// Key exchange groups for c360's own https (NSA PQC advisory, action 2): ML-KEM hybrids first (SecP384r1MLKEM1024 =
+// CNSA 2.0, X25519MLKEM768 = what browsers send), then the classical ones. Only when this Node's OpenSSL has ML-KEM.
+export const PQ_GROUPS = 'SecP384r1MLKEM1024:X25519MLKEM768:X25519:P-384:P-256';
+export function tlsGroups(make = o => tlsLib.createSecureContext(o)) {
+  try { make({ ecdhCurve: PQ_GROUPS }); return { ecdhCurve: PQ_GROUPS }; } catch { return {}; }
+}
+export function createTlsReloader({ cert, key, read = f => readFileSync(f), stat = f => statSync(f), log = l => console.log(l), extra = {} }) {
   let seen = '';
   const stamp = () => [cert, key].map(f => { const s = stat(f); return `${s.mtimeMs}:${s.size}`; }).join('|');
   return {
-    load() { seen = stamp(); return { cert: read(cert), key: read(key) }; },
+    load() { seen = stamp(); return { cert: read(cert), key: read(key), ...extra }; },
     reloadIfChanged(server) {
       let now;
       try { now = stamp(); } catch { return false; }
       if (now === seen) return false;
       try {
-        const pair = { cert: read(cert), key: read(key) };
+        const pair = { cert: read(cert), key: read(key), ...extra };
         server.setSecureContext(pair);
         seen = now;
         log('c360: https certificate reloaded (cert.pem/key.pem changed)');
@@ -96,6 +104,7 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
   auth = createAuth({ config: authConfig(), fetchImpl, port, hostKey: () => hostToolsKey(csrDir) }),
   adcsDir = proofsDir, adcsTargets = createAdcsTargets(adcsDir, { now }), adcsTracker = createAdcsTracker(adcsDir, { now }),
   detectionStore = createDetectionStore(proofsDir, { now }), riskStore = createRiskStore(proofsDir, { now }),
+  pqcStore = createPqcStore(proofsDir), pqcScan = runPqcScan, pqcConfig = () => siteConfig().pqc || {},
   readOnly = process.env.C360_READONLY === '1' } = {}) {
   const app = express();
   app.locals.auth = auth;
@@ -403,6 +412,27 @@ export function createApp({ inboxDir = inbox, now = () => new Date(), scheduler 
       res.json(await testIssuer(req.params.kind, inv, tests(), { fetchImpl, now: now() }));
     } catch (err) { next(err); }
   });
+  // PQC readiness (server/pqc.mjs): providers and TLS services scored against the NSA PQC advisory and CNSA 2.0.
+  // GET shows the last live check; POST runs a new one (TLS ClientHellos only, read-only) and keeps it in pqc-scan.json.
+  let pqcRunning = null;
+  const pqcOptions = () => ({ extra: pqcConfig().endpoints || [] });
+  async function pqcCheck() {
+    if (!pqcRunning) {
+      pqcRunning = (async () => {
+        const { inv } = await inventory();
+        return pqcStore.write(await pqcScan(scanTargets(inv, pqcOptions()), { now }));
+      })().finally(() => { pqcRunning = null; });
+    }
+    return pqcRunning;
+  }
+  app.locals.pqcCheck = pqcCheck;
+  app.locals.pqcStore = pqcStore;
+  app.get('/api/pqc', async (req, res, next) => {
+    try { const { inv } = await inventory(); res.json({ ...pqcView(inv, pqcStore.read(), pqcOptions()), running: Boolean(pqcRunning) }); } catch (err) { next(err); }
+  });
+  app.post('/api/pqc/scan', async (req, res, next) => {
+    try { await pqcCheck(); const { inv } = await inventory(); res.json(pqcView(inv, pqcStore.read(), pqcOptions())); } catch (err) { next(err); }
+  });
   app.get('/api/tests/host/:id', async (req, res) => {
     const r = await hostQueue.result(req.params.id);
     if (!r) return res.status(404).json({ error: 'no such request' });
@@ -422,6 +452,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const tick = () => app.locals.inventory().catch(err => console.log(`c360: inventory rebuild failed: ${err.message}`));
   setTimeout(tick, 30_000).unref();
   setInterval(tick, 3600_000).unref();
+  // PQC readiness: a live TLS check of providers and TLS services once a day (and 5 minutes after start if the last one is older).
+  const pqcTick = () => {
+    const last = Date.parse(app.locals.pqcStore.read()?.at || 0) || 0;
+    if (Date.now() - last > 23 * 3600_000) app.locals.pqcCheck().catch(err => console.log(`c360: PQC check failed: ${err.message}`));
+  };
+  setTimeout(pqcTick, 300_000).unref();
+  setInterval(pqcTick, 3600_000).unref();
   const shown = host === '127.0.0.1' ? 'localhost' : host;
   app.listen(port, host, () => console.log(`c360 on http://${shown}:${port}  (inbox: ${inbox})`));
   // HTTPS as well when a certificate and key are mounted (PEM files in C360_TLS_DIR: cert.pem with the chain, key.pem).
@@ -430,7 +467,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const cert = path.join(tlsDir, 'cert.pem'), key = path.join(tlsDir, 'key.pem');
   const httpsPort = Number(process.env.C360_HTTPS_PORT || 3443);
   let httpsServer = null;
-  const tls = createTlsReloader({ cert, key });
+  const tls = createTlsReloader({ cert, key, extra: tlsGroups() });
   const startHttps = () => {
     if (httpsServer || !(existsSync(cert) && existsSync(key))) return;
     try {

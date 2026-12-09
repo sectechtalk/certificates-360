@@ -100,13 +100,18 @@ export async function awsCall(ctx, region, service, action, payload = {}) {
     const code = String(j.__type || '').split('#').pop() || `HTTP${res.status}`;
     if (/Throttl|TooManyRequests|RateExceeded/i.test(code) && attempt < 2) { await ctx.sleep(1000 * (attempt + 1)); continue; }
     const err = new Error(`${service} ${region} ${action}: ${code}${j.message || j.Message ? `: ${str(j.message || j.Message, 300)}` : ''}`);
-    err.status = res.status; err.code = code;
+    err.status = res.status; err.code = code; err.service = service;
     throw err;
   }
 }
 const isDenied = err => /AccessDenied|NotAuthorized|UnauthorizedOperation/i.test(err.code || '');
+// An explicit deny in an AWS Organizations service control policy (the AWS Free plan has one that turns some services
+// off, Secrets Manager among them). The IAM policy can't change that, so c360 skips the service instead of failing.
+const SERVICE_NAME = { acm: 'ACM', secretsmanager: 'Secrets Manager', kms: 'KMS', cloudtrail: 'CloudTrail' };
+export const isOrgBlocked = err => isDenied(err) && /service control policy|organizations/i.test(err.message || '');
 const isBadKey = err => /UnrecognizedClient|InvalidClientTokenId|InvalidSignature|SignatureDoesNotMatch|IncompleteSignature/i.test(err.code || '');
 function explain(err) {
+  if (isOrgBlocked(err)) return `${err.service || 'this service'} is turned off for this AWS account by an organization service control policy (on the AWS Free plan some services stay off until you upgrade the plan); c360 skips it`;
   if (isBadKey(err)) return `${err.message} (AWS does not accept the collector's access key: run ${AWS_SETUP} -Apply -NewKey on the Docker host)`;
   if (isDenied(err)) return `${err.message} (the c360-collector IAM user lacks this read permission: run ${AWS_SETUP} -Apply again to reset its policy)`;
   return err.message;
@@ -137,7 +142,7 @@ async function acmCertificates(ctx, region, envelope) {
     if (!['ISSUED', 'EXPIRED', 'REVOKED', 'INACTIVE'].includes(c.Status)) { pending++; continue; }   // no certificate yet
     let pem;
     try { pem = (await awsCall(ctx, region, 'acm', 'GetCertificate', { CertificateArn: arn })).Certificate; }
-    catch (err) { envelope.errors.push(explain(err)); if (isDenied(err) || isBadKey(err)) return; continue; }
+    catch (err) { if (isOrgBlocked(err)) throw err; envelope.errors.push(explain(err)); if (isDenied(err) || isBadKey(err)) return; continue; }
     const der = pemToDerB64(pem);
     if (!der) continue;
     const inUse = c.InUse === true ? ' (in use)' : '';
@@ -179,7 +184,7 @@ async function kmsKeys(ctx, region, envelope) {
   for (const k of keys.slice(0, 500)) {
     let m;
     try { m = (await awsCall(ctx, region, 'kms', 'DescribeKey', { KeyId: k.KeyId })).KeyMetadata || {}; }
-    catch (err) { envelope.errors.push(explain(err)); if (isDenied(err) || isBadKey(err)) return; continue; }
+    catch (err) { if (isOrgBlocked(err)) throw err; envelope.errors.push(explain(err)); if (isDenied(err) || isBadKey(err)) return; continue; }
     if (m.KeyManager !== 'CUSTOMER') continue;     // AWS managed keys are rotated by AWS every year
     let rotation = null;
     if (m.KeySpec === 'SYMMETRIC_DEFAULT' && m.KeyState === 'Enabled' && m.Origin !== 'EXTERNAL') {
@@ -198,7 +203,7 @@ async function kmsKeys(ctx, region, envelope) {
 // carries names, locations and dates only.
 export async function collectAws({ env = process.env, now = () => new Date(), fetchImpl = fetch, sleep = defaultSleep, host = env.C360_HOST || 'c360-host' } = {}) {
   const envelope = { schema: ENVELOPE_SCHEMA, collector: AWS_COLLECTOR, host, collectedAt: now().toISOString(), certificates: [], keys: [], secrets: [], errors: [],
-    aws: { regions: [], acm: [], pending: 0 } };
+    aws: { regions: [], acm: [], pending: 0, blocked: [] } };
   const s = awsSettings(env);
   envelope.aws.regions = s.regions;
   if (s.mode === 'off') return envelope;
@@ -209,6 +214,8 @@ export async function collectAws({ env = process.env, now = () => new Date(), fe
     for (const fn of [acmCertificates, secretsManager, kmsKeys]) {
       try { await fn(ctx, region, envelope); }
       catch (err) {
+        // Turned off by the account's organization (AWS Free plan): noted in aws.blocked, not an error.
+        if (isOrgBlocked(err)) { const b = `${SERVICE_NAME[err.service] || err.service || fn.name} (${region})`; if (!envelope.aws.blocked.includes(b)) envelope.aws.blocked.push(b); continue; }
         envelope.errors.push(scrub(explain(err)));
         if (isBadKey(err)) { envelope.errors = envelope.errors.map(scrub); return envelope; }   // a wrong key fails every call the same way
       }
@@ -223,7 +230,7 @@ export async function collectAws({ env = process.env, now = () => new Date(), fe
 // (IAM, console sign-in) in us-east-1, where AWS records them. LookupEvents allows 2 calls a second per region.
 export async function lookupCloudTrail({ env = process.env, now = () => new Date(), fetchImpl = fetch, sleep = defaultSleep, regional = [], global = [], hours = 24 } = {}) {
   const s = awsSettings(env);
-  const out = { mode: s.mode, events: [], errors: [], denied: false, problems: s.problems };
+  const out = { mode: s.mode, events: [], errors: [], denied: false, blocked: false, problems: s.problems };
   if (s.mode !== 'key') return out;
   const ctx = { s, now, fetchImpl, sleep };
   const end = now().getTime(), start = end - hours * 3600_000;
@@ -240,6 +247,7 @@ export async function lookupCloudTrail({ env = process.env, now = () => new Date
         r = await awsCall(ctx, region, 'cloudtrail', 'LookupEvents', { LookupAttributes: [{ AttributeKey: 'EventName', AttributeValue: eventName }],
           StartTime: start / 1000, EndTime: end / 1000, MaxResults: 50, ...(token ? { NextToken: token } : {}) });
       } catch (err) {
+        if (isOrgBlocked(err)) { out.blocked = true; return out; }
         if (isDenied(err)) { out.denied = true; out.errors.push(explain(err)); return out; }
         out.errors.push(String(explain(err)).split(s.secretAccessKey).join('***'));
         if (isBadKey(err)) return out;

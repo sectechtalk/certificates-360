@@ -30,6 +30,13 @@
     CRLs: the CA's own CRL files, and every CDP / AIA / OCSP address in its certificate and in its newest issued
       certificate, fetched from the CA (HTTP GET or LDAP read) to prove they answer and the CRLs are current
     IIS (appcmd list only): web enrollment and enrollment web service applications, bindings, SSL, EPA, providers
+    Locksmith cross-check (third party, free): after the c360 reads, the same CA runs Locksmith
+      (github.com/jakehildreth/Locksmith) in -Mode 2 only (find and list, never fix; Mode 4 is never used). c360
+      compares its own ESC findings with Locksmith's on the AD CS hardening page. The script is a pinned copy,
+      data\tools\Invoke-Locksmith.ps1, fetched once with -GetLocksmith and checked against a SHA-256 on every run. It
+      is passed in as text and run from memory; nothing is installed on the CA. Locksmith needs the ActiveDirectory
+      PowerShell module on the CA: when the CA lacks it, the run is skipped and the page says so (c360 never installs
+      RSAT, and Locksmith's own RSAT install is never reached).
   Result: data\inbox\adcsaudit-<COMPUTER>-<target>.json. Nothing is changed in Active Directory, on the CA or in IIS.
   c360 turns it into the AD CS hardening, Issued certificates review, CA hierarchy and health, and Findings pages.
 
@@ -37,6 +44,8 @@
               c360 page; this is what the scheduled task runs every 15 minutes.
   -Target     audit only these target ids.   -VMName  audit one VM now, outside the list.
   -Local      run the reads on THIS computer (a domain-joined CA server), writing into -Inbox.
+  -GetLocksmith  download the pinned Locksmith script into data\tools (checks its SHA-256), then stop.
+  -NoLocksmith   skip the Locksmith cross-check on this run.
   -Install    register the scheduled task "c360 AD CS audit" (every 15 minutes, as you, elevated: PowerShell Direct
               needs it). Daily audits stay daily; a target added or "Run now" on the page is audited within 15 minutes.
   Needs: PowerShell 7 as administrator (or a member of Hyper-V Administrators) on the Docker host.
@@ -53,6 +62,8 @@ param(
     [switch]$Local,
     [switch]$Install,
     [switch]$Scheduled,
+    [switch]$GetLocksmith,
+    [switch]$NoLocksmith,
     [int]$IssuedDays = 30,
     [int]$IssuedMax = 5000,
     [string]$Repo = (Split-Path -Parent $PSScriptRoot),
@@ -71,6 +82,22 @@ $Shared = Join-Path $Repo 'data\tests'   # shared with the container (/data/test
 $TargetsFile = Join-Path $Shared 'adcs-targets.json'
 $StateFile = Join-Path $Shared 'adcs-targets.state.json'
 $RequestsFile = Join-Path $Shared 'adcs-run-requests.json'
+# Locksmith (third party, MIT): one pinned commit of its single-file script. Bump all three together after reading the diff.
+$LocksmithCommit = 'dcd014dd7f1ad5b09353ec53c99fe1102e25e81c'
+$LocksmithSha256 = 'B13C76EDC547085804B1073655FECAE22236A6350E0B2D87C985BA45AACE23A5'
+$LocksmithUrl = "https://raw.githubusercontent.com/jakehildreth/Locksmith/$LocksmithCommit/Invoke-Locksmith.ps1"
+$LocksmithFile = Join-Path $Repo 'data\tools\Invoke-Locksmith.ps1'
+if ($GetLocksmith) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $LocksmithFile) | Out-Null
+    $tmp = "$LocksmithFile.download"
+    Invoke-WebRequest -Uri $LocksmithUrl -OutFile $tmp -UseBasicParsing
+    $got = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    if ($got -ne $LocksmithSha256) { Remove-Item -LiteralPath $tmp -Force; throw "Locksmith download has SHA-256 $got, expected $LocksmithSha256. Not saved." }
+    Move-Item -LiteralPath $tmp -Destination $LocksmithFile -Force
+    Write-Host "Saved Locksmith (commit $($LocksmithCommit.Substring(0, 7)), SHA-256 checked) to $LocksmithFile" -ForegroundColor Green
+    Write-Host "Check: (Get-FileHash '$LocksmithFile').Hash -eq '$LocksmithSha256'"
+    return
+}
 $isAdmin = $IsWindows -and ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if ($Install) {
@@ -160,7 +187,10 @@ $audit = {
                 $out.templates += @{ name = [string](Get-One $p 'cn'); displayName = [string](Get-One $p 'displayName'); schemaVersion = (Get-One $p 'msPKI-Template-Schema-Version'); oid = [string](Get-One $p 'msPKI-Cert-Template-OID')
                     nameFlag = (Get-One $p 'msPKI-Certificate-Name-Flag'); enrollmentFlag = (Get-One $p 'msPKI-Enrollment-Flag'); privateKeyFlag = (Get-One $p 'msPKI-Private-Key-Flag')
                     raSignature = (Get-One $p 'msPKI-RA-Signature'); ekus = @(Get-Many $p 'pKIExtendedKeyUsage'); appPolicies = @(Get-Many $p 'msPKI-Certificate-Application-Policy')
-                    issuancePolicies = @(Get-Many $p 'msPKI-Certificate-Policy'); owner = $acl.owner; aces = $acl.aces }
+                    issuancePolicies = @(Get-Many $p 'msPKI-Certificate-Policy'); owner = $acl.owner; aces = $acl.aces
+                    keySpec = (Get-One $p 'pKIDefaultKeySpec'); minKeySize = (Get-One $p 'msPKI-Minimal-Key-Size')
+                    keyUsage = $(if ($ku = Get-One $p 'pKIKeyUsage') { if ($ku -is [byte[]]) { [int]$ku[0] } else { $null } } else { $null })
+                    raAppPolicies = [string](Get-One $p 'msPKI-RA-Application-Policies') }
             } catch { [void]$errors.Add("template $($t.Name): $($_.Exception.Message)") }
         }
     } catch { [void]$errors.Add("certificate templates: $($_.Exception.Message)") }
@@ -265,7 +295,9 @@ $audit = {
             $method = 'cdp'
             foreach ($line in ($e.Format($true) -split "`r?`n")) {
                 if ($line -match 'Access Method=') { $method = $(if ($line -match '1\.3\.6\.1\.5\.5\.7\.48\.1|On-line Certificate Status') { 'ocsp' } else { 'caIssuers' }) }
-                if ($line -match 'URL=(\S+)') { $list += @{ url = $Matches[1]; method = $method } }
+                # AD CS puts the CA name in its URLs, spaces included. Windows then shows the address twice:
+                # "URL=http://host/pki/My CA.crl (http://host/pki/My%20CA.crl)". Keep the encoded one when it is there.
+                if ($line -match 'URL=(.+?)(?:\s+\((\S+)\))?\s*$') { $list += @{ url = $(if ($Matches[2]) { $Matches[2] } else { $Matches[1] }); method = $method } }
             }
         }
         $list
@@ -275,7 +307,8 @@ $audit = {
         if (-not $ks) { try { $ks = $x.PublicKey.EncodedKeyValue.RawData.Length * 8 } catch { } }
         @{ subject = $x.Subject; issuer = $x.Issuer; thumbprint = $x.Thumbprint; serial = $x.SerialNumber
             notBefore = $x.NotBefore.ToUniversalTime().ToString('o'); notAfter = $x.NotAfter.ToUniversalTime().ToString('o')
-            keyAlgorithm = $x.PublicKey.Oid.FriendlyName; keySize = $ks; signatureAlgorithm = $x.SignatureAlgorithm.FriendlyName
+            keyAlgorithm = $(if ($x.PublicKey.Oid.FriendlyName) { $x.PublicKey.Oid.FriendlyName } else { $x.PublicKey.Oid.Value }); keySize = $ks
+            signatureAlgorithm = $(if ($x.SignatureAlgorithm.FriendlyName) { $x.SignatureAlgorithm.FriendlyName } else { $x.SignatureAlgorithm.Value })
             cdp = @(Get-UrlList $x '2.5.29.31'); aia = @(Get-UrlList $x '1.3.6.1.5.5.7.1.1') }
     }
     $pkiSeen = @{}
@@ -359,7 +392,12 @@ $audit = {
         $h = [ordered]@{ ca = $localCa.commonName; caType = $ci.CAType; roleSeparation = $ci.RoleSeparationEnabled; auditFilter = $ci.AuditFilter
             validityPeriod = $ci.ValidityPeriod; validityUnits = $ci.ValidityPeriodUnits; crlPeriod = $ci.CRLPeriod; crlUnits = $ci.CRLPeriodUnits
             deltaPeriod = $ci.CRLDeltaPeriod; deltaUnits = $ci.CRLDeltaPeriodUnits; crlPublication = @($ci.CRLPublicationURLs | Where-Object { $_ }); aiaPublication = @($ci.CACertPublicationURLs | Where-Object { $_ })
-            keyProvider = $null; keyProviderType = $null; keyAlgorithm = $null; hashAlgorithm = $null; caCerts = @(); crlFiles = @(); urls = @(); osAudit = $null }
+            keyProvider = $null; keyProviderType = $null; keyAlgorithm = $null; hashAlgorithm = $null; caCerts = @(); crlFiles = @(); urls = @(); osAudit = $null
+            osName = $null; osBuild = $null; osUbr = $null }
+        try {   # Windows build, for the post-quantum (ML-DSA) minimum: Windows Server 2025 with KB5087539 = 26100.32860 or later
+            $nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+            $h.osName = [string]$nt.ProductName; $h.osBuild = [int]$nt.CurrentBuild; $h.osUbr = $(if ($null -ne $nt.UBR) { [int]$nt.UBR } else { $null })
+        } catch { [void]$errors.Add("Windows version: $($_.Exception.Message)") }
         try {
             $csp = Get-ItemProperty (Join-Path $caKey 'CSP') -ErrorAction Stop
             $h.keyProvider = [string]$csp.Provider; $h.keyProviderType = $csp.ProviderType; $h.keyAlgorithm = [string]$csp.CNGPublicKeyAlgorithm
@@ -445,6 +483,44 @@ $audit = {
     $out | ConvertTo-Json -Depth 10 -Compress
 }
 
+# ---- Locksmith cross-check: runs INSIDE the CA right after the audit (Windows PowerShell 5.1). Mode 2 only. ----
+# The script arrives as text and runs from memory. Without the ActiveDirectory module it does not start, so Locksmith's
+# own RSAT install is never reached. Its CSV goes to a temp folder that is deleted before returning. Returns JSON.
+$locksmithRun = {
+    param([string]$Text)
+    $r = [ordered]@{ ran = $false; reason = ''; version = ''; computer = $env:COMPUTERNAME; issues = @() }
+    if (-not (Get-Module -ListAvailable -Name ActiveDirectory)) {
+        $r.reason = "Not run: Locksmith needs the ActiveDirectory PowerShell module (RSAT-AD-PowerShell) on $($env:COMPUTERNAME). c360 does not install it."
+        return ($r | ConvertTo-Json -Compress)
+    }
+    if ($Text -match "\`$Version = '([0-9.]+)'") { $r.version = $Matches[1] }
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('c360-locksmith-' + [guid]::NewGuid().ToString('N'))
+    $finished = $false
+    try {
+        $sb = [scriptblock]::Create($Text.TrimStart([char]0xFEFF))
+        # One-pass loop: Locksmith uses 'break' to stop early, which must end only this loop, not the whole run.
+        foreach ($once in 1) { $null = & $sb -Mode 2 -Scans All -OutputPath $dir *>&1; $finished = $true }
+        if (-not $finished) { $r.reason = 'Locksmith stopped early (for example Restricted Admin Mode); no results.' }
+        else {
+            $r.ran = $true
+            $csv = Get-ChildItem -LiteralPath $dir -Filter '*ADCSIssues.CSV' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($csv) {
+                $r.issues = @(Import-Csv -LiteralPath $csv.FullName | Select-Object -First 500 | ForEach-Object {
+                    [ordered]@{ forest = [string]$_.Forest; technique = [string]$_.Technique; name = [string]$_.Name; issue = [string]$_.Issue; risk = [string]$_.Risk } })
+            }
+        }
+    } catch { $r.ran = $false; $r.reason = "Locksmith failed: $($_.Exception.Message)" }
+    finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    $r | ConvertTo-Json -Depth 4 -Compress
+}
+function Get-LocksmithText {
+    if ($NoLocksmith) { return @{ text = $null; reason = 'Not run: -NoLocksmith was given.' } }
+    if (-not (Test-Path -LiteralPath $LocksmithFile)) { return @{ text = $null; reason = "Not run: Locksmith is not on $env:COMPUTERNAME yet. Fetch it once: pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -GetLocksmith" } }
+    $h = (Get-FileHash -LiteralPath $LocksmithFile -Algorithm SHA256).Hash
+    if ($h -ne $LocksmithSha256) { return @{ text = $null; reason = "Not run: $LocksmithFile has SHA-256 $h, not the pinned $LocksmithSha256. Fetch it again with -GetLocksmith." } }
+    @{ text = (Get-Content -Raw -LiteralPath $LocksmithFile); reason = '' }
+}
+
 # ---- The targets list (data\tests\adcs-targets.json), its run state and the run requests from the c360 page ----
 Import-Module (Join-Path $Repo 'collectors\C360.Collector.psm1') -Force
 function Read-JsonFile($path) { if (Test-Path -LiteralPath $path) { try { return (Get-Content -Raw -LiteralPath $path) | ConvertFrom-Json -AsHashtable } catch { Write-Host "Problem: $path is not valid JSON: $($_.Exception.Message)" -ForegroundColor Yellow } }; $null }
@@ -480,10 +556,13 @@ function Invoke-AdcsTarget {
     $problems = @()
     $json = $null
     $opt = @{ issuedDays = $IssuedDays; issuedMax = $IssuedMax; checkUrls = $true }
+    $ls = Get-LocksmithText
+    $lsJson = $null
     try {
         if ($T.connect -eq 'local') {
             Write-Host "AD CS audit on this computer ($env:COMPUTERNAME), read-only."
             $json = & $audit $opt
+            if ($json -and $ls.text) { Write-Host 'Locksmith cross-check (Mode 2, read-only).'; $lsJson = & $locksmithRun $ls.text }
         } else {
             if (-not $T.vm) { throw "target '$($T.id)' names no VM." }
             $vm = try { Get-VM -Name $T.vm -ErrorAction Stop } catch { $null }
@@ -496,7 +575,14 @@ function Invoke-AdcsTarget {
             elseif ($T.secret -eq $AdminSecret -and ($T.user -or $User)) { $cred = [pscredential]::new($(if ($T.user) { $T.user } else { $User }), $secret) }
             else { throw "Vault secret '$($T.secret)' is not a login (PSCredential). Only '$AdminSecret' (C360_CA_ADMIN_SECRET) may be a bare password. Store a login: Set-Secret -Vault $Vault -Name '$($T.secret)' -Secret (Get-Credential)" }
             Write-Host "AD CS audit inside CA VM $($T.vm) (PowerShell Direct) as $($cred.UserName), read-only."
-            try { $json = Invoke-Command -VMName $T.vm -Credential $cred -ScriptBlock $audit -ArgumentList $opt } finally { $cred = $null; $secret = $null }
+            try {
+                $json = Invoke-Command -VMName $T.vm -Credential $cred -ScriptBlock $audit -ArgumentList $opt
+                if ($json -and $ls.text) {
+                    Write-Host "Locksmith cross-check inside $($T.vm) (Mode 2, read-only)."
+                    try { $lsJson = Invoke-Command -VMName $T.vm -Credential $cred -ScriptBlock $locksmithRun -ArgumentList $ls.text }
+                    catch { $ls.reason = "Locksmith failed: $($_.Exception.Message)" }
+                }
+            } finally { $cred = $null; $secret = $null }
         }
     } catch { $problems += "AD CS audit ($($T.id)): $($_.Exception.Message)" }
 
@@ -506,6 +592,8 @@ function Invoke-AdcsTarget {
         $adcs = ($json | Out-String) | ConvertFrom-Json -AsHashtable
         $envelope.errors = @($envelope.errors + @($adcs['errors']) | Where-Object { $_ })
         $adcs.Remove('errors')
+        $adcs.locksmith = $(if ($lsJson) { ($lsJson | Out-String) | ConvertFrom-Json -AsHashtable } else { [ordered]@{ ran = $false; reason = $ls.reason; issues = @() } })
+        $adcs.locksmith.commit = $LocksmithCommit.Substring(0, 7)
         $adcs.target = [ordered]@{ id = $T.id; name = $T.name; owner = $T.owner; connect = $T.connect; vm = $T.vm }
         $envelope.adcs = $adcs
     }
@@ -513,6 +601,7 @@ function Invoke-AdcsTarget {
     $forest = $null
     if ($envelope.Contains('adcs')) {
         $a = $envelope.adcs; $forest = $a.forest.name
+        if ($a.locksmith.ran) { Write-Host "Locksmith $($a.locksmith.version): $(@($a.locksmith.issues).Count) issue(s)." -ForegroundColor Green } elseif ($a.locksmith.reason) { Write-Host $a.locksmith.reason -ForegroundColor Yellow }
         Write-Host ("Read {0} templates, {1} CA(s) ({2}), {3} issued certificates, {4} CA certificates in forest {5}." -f @($a.templates).Count, @($a.cas).Count, ((@($a.cas) | ForEach-Object { "$($_.name)$(if ($_.local) { ' with registry, database and IIS' })" }) -join ', '), @($a.issued.rows).Count, @($a.pki).Count, $forest) -ForegroundColor Green
     }
     foreach ($p in $envelope.errors) { Write-Host "Problem: $p" -ForegroundColor Yellow }

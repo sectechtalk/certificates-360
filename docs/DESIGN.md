@@ -134,7 +134,7 @@ Shown on **Inventory → Secrets** (the Entra apps page became part of it).
   tenant scan is the shared package `@sectechtalk/f360-collector`, the same code f-360 uses. It is a release `.tgz`
   vendored in `vendor/` and installed with `npm install ./vendor/<file>` (package.json: `file:vendor/...`); the
   Dockerfile copies `vendor/` before `npm ci`, so the build needs no token and no registry. Its source is never copied
-  into c-360 and it is not a sidecar. The command line `f360-collect` is also in the image (`node_modules/.bin`).
+  into c360 and it is not a sidecar. The command line `f360-collect` is also in the image (`node_modules/.bin`).
 * **Sign-in**: app registration with Microsoft Graph *application* permissions `Application.Read.All` and
   `Directory.Read.All` (read-only, admin consent). `F360_TENANT_ID` and `F360_CLIENT_ID` come from `.env`; the client
   secret comes from the host vault (`C360_SECRET_VAULT`, secret `f360-client-secret`), which

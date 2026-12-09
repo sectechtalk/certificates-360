@@ -10,6 +10,28 @@
   // Every page: { what, use: [steps], examples: [text], why }. app.js adds live detail under some pages (Discovery
   // settings, the computers that run collectors here).
   const PAGES = {
+    start: {
+      what: 'The first page in the menu: what Certificates 360 is in two sentences, a first hour in six steps (each opens its page), and what every section of the menu is for. Nothing on it is live data, so it reads the same on the first day as on the hundredth.',
+      use: [
+        'On your first day, read the welcome, then work down "Your first hour" in order. Each step title opens the page it talks about.',
+        'When you cannot remember where something lives, "What each menu section is for" lists the sections top to bottom.'
+      ],
+      examples: [
+        'A colleague asks "is the web server certificate about to expire?": the first hour points you at Expiry, and the menu table tells you Issued holds every certificate if you need its history.'
+      ],
+      why: 'Every 360 app starts with the same New hire section (Start here, Project setup, Feature requests), so someone who learned one app knows where to begin in the next.'
+    },
+    setup: {
+      what: 'How Certificates 360 runs: the Docker container on port 3360, the one command that updates and restarts it after a merge, the fictional-data demo, and what sign-in, https, the Luna partition and the collectors each need.',
+      use: [
+        'After a pull request is merged, run the update command in the table in PowerShell 7 in the c360 folder, then check the container shows healthy.',
+        'Before you change sign-in or add a computer, read "What each part needs" for the permissions and tools that part expects.'
+      ],
+      examples: [
+        'The page asks you to sign in from another computer but Entra refuses: the table says sign-in beyond the Docker host needs https and a certificate in local/tls.'
+      ],
+      why: 'Setup steps are easy to forget between changes. Keeping them on a page inside the app means nobody has to remember them or dig through the README.'
+    },
     newhire: {
       what: 'The start page for a new certificate owner: what needs you today (live counts from the inventory), what you are responsible for, a first-week plan, the requests people will bring you, the words you will hear, and what c360 does not do.',
       use: [
@@ -22,6 +44,18 @@
         '"Expiring within 30 days: 3, 1 of them within 7 days" opens Expiry already filtered to the 7-day band, so you start with the certificate that breaks first.'
       ],
       why: 'Certificate management is a job of many small, scheduled checks. This page turns them into one list so nothing is forgotten, and gives someone new a map of the rest of c360.'
+    },
+
+    feedback: {
+      what: 'Where to ask for a new Certificates 360 feature or report a bug. The button opens the shared ticket form of the change-request service the 360 apps use, with Certificates 360 already chosen, and the ticket becomes a numbered change request filed with your own sign-in.',
+      use: [
+        'Choose Open the ticket form. It opens in a new tab.',
+        'Pick Feature request or Bug report, give it a short title and the details, and choose File ticket. You get the change number straight away.'
+      ],
+      examples: [
+        'Feature request "Export the Expiry list to CSV", details "A Download button above the table, with every column shown." It is filed with a change number you can follow.'
+      ],
+      why: 'One place for every request about every 360 app means nothing is lost in email, and each request shows who asked and what happened to it.'
     },
 
     expiry: {
@@ -202,6 +236,37 @@
         'High, "Expires in 5 days" on www.contoso.example, first seen 26 days ago, fix by 30 days: still on time. If it is not renewed by then it turns overdue and appears under "Past the fix-by date" in the report.'
       ],
       why: 'Finding problems once is easy; showing that risk goes down over time, that each item was closed within an agreed time and that the closes are verified is what SOC 2 monitoring (CC4.1, CC4.2) asks for. This page gives that trend and its evidence without a separate spreadsheet.'
+    },
+
+    pqc: {
+      what: 'Post-quantum readiness, scored against the NSA advisory "Immediate Actions to Push Toward Post-Quantum" (December 2026) and CNSA 2.0. For every certificate provider c360 reads: what it can issue today, classical (RSA sizes, ECDSA curves) and post-quantum (ML-DSA, ML-KEM), from the vendor documentation, plus what it actually issued here. For every provider endpoint and every TLS service the TLS sweep found: a live check of the TLS versions, cipher suites and key exchange groups the server accepts, including the ML-KEM hybrids.',
+      use: [
+        'Read the tiles: how many endpoints are CNSA 2.0 ready (ML-KEM-1024), post-quantum hybrid (ML-KEM-768), classical only or legacy, and how many certificates and CA keys are below CNSA 1.0.',
+        'Press a provider to see its key types with their NSA class, its post-quantum status and the vendor source, the CA keys checked against the NSA root rule (RSA 3072 or P-384), and its endpoint check.',
+        'Press a TLS service to see every accepted version, suite and group, and the exact NSA finding for each. Fix the Legacy ones first, then add ML-KEM to the Classical ones.',
+        'Every column header in the tables is a dropdown: sort, search the values and tick the ones to show. In Certificate providers, key types and algorithms are listed one by one, so you can pick every provider that can issue ML-DSA-87.',
+        'Use the two scored tables (TLS cipher suites and key exchange groups) to pick what your servers should offer: each shows what IANA, Mozilla, NIST, BSI and NSA CNSA say and a 0-100 safety score averaged from them. Only the ML-KEM groups are quantum-safe.',
+        'The check runs once a day. After a change, press "Run the PQC check now" to confirm it. It only sends TLS ClientHellos (like the TLS sweep): no login, nothing changed on the server.'
+      ],
+      examples: [
+        'www.contoso.example:443: TLS 1.2 and 1.3, groups X25519MLKEM768, x25519, secp256r1: "Post-quantum hybrid". Next step for CNSA 2.0: offer SecP384r1MLKEM1024 and the TLS_AES_256_GCM_SHA384 suite.',
+        'Issuing CA on RSA 2048 under a root on RSA 2048: both flagged under NSA action 3. The CA can issue ML-DSA-87 only from a new CA install, so the plan is a new PQC issuing CA, not a renewal of the old one.'
+      ],
+      why: 'NSA expects owners of systems to inventory their cryptography, move TLS to 1.3 with post-quantum key exchange, stand up post-quantum CAs and replace certificates on quantum-vulnerable keys. This page turns that advisory into a list per provider and per server, and shows progress every day.'
+    },
+
+    pqcplan: {
+      what: 'The answer to "why can\'t we just switch our existing CA to post-quantum?". An AD CS CA keeps the key algorithm it was installed with, ML-DSA needs a new install on an up-to-date Windows Server 2025 under an ML-DSA root, and ML-DSA certificates are signature only and need clients that can validate them. The page lists every CA c360 read from AD CS with its key and whether it can go PQC, the reasons with their sources, the options, and the plan that works: a PQC hierarchy next to the classical one.',
+      use: [
+        'Read "Your CAs today": every CA with a classical key (RSA or ECDSA) is marked "cannot be converted". An ML-DSA key means that CA is already post-quantum.',
+        'Read the reasons in order; each says what it means for your CA and links to the Microsoft source.',
+        'Use "The options" table when someone proposes a shortcut, and the plan to agree the order of the move. Track the progress on PQC readiness.'
+      ],
+      examples: [
+        'Issuing CA with an RSA 4096 key under an RSA 4096 root: "Classical key: cannot be converted". Build an ML-DSA root and issuing CA next to it; keep domain controller, Kerberos, EFS and Secure Email templates on the RSA CA.',
+        'A new ML-DSA-87 issuing CA under an ML-DSA-87 offline root: "Already post-quantum". Publish only signature templates (web server, computer, user signature, code signing) on it.'
+      ],
+      why: 'Going post-quantum is often pictured as a setting on the CA that already exists. It is not, and trying to force it (reinstalling the CA, or hanging an ML-DSA CA under an RSA root) breaks revocation or leaves the chain quantum-vulnerable. This page gives the reasons and the safe plan in one place.'
     },
 
     detections: {

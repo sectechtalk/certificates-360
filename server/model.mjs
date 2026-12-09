@@ -216,11 +216,11 @@ export function buildInventory(allEnvelopes, now = new Date(), { expectedIssuers
   const requests = [];
   const credentials = new Map();  // Entra app credentials (entra collector), keyed by the f360 upsert id
   const hostSecrets = new Map();  // secret names + locations (secrets and keyvault collectors), never values
-  const adcsRuns = new Map();      // AD CS hardening audit (adcsaudit collector): the newest run per forest wins
+  const adcsRuns = new Map();      // AD CS hardening audit (adcsaudit collector): the newest run per CA server wins (a forest can hold several CAs)
   for (const e of envelopes) {
     if (e.adcs) {
       const data = cleanAdcs(e.adcs);
-      const key = String(data?.forest?.name || data?.collectedFrom || e.host || '').toLowerCase();
+      const key = `${data?.forest?.name || ''}|${data?.collectedFrom || e.scope || ''}`.toLowerCase();
       const prev = adcsRuns.get(key);
       if (data && (!prev || Date.parse(e.collectedAt) > Date.parse(prev.collectedAt))) adcsRuns.set(key, { data, collectedAt: e.collectedAt, host: e.host });
     }

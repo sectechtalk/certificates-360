@@ -388,6 +388,7 @@ async function awsRules({ env, now, fetchImpl, sleep, envelope, run }) {
   if (s.mode !== 'key') { for (const r of rules) run(r, { state: 'error', message: `AWS sign-in is incomplete: ${s.problems.join('; ')}` }); return; }
   const r = await lookupCloudTrail({ env, now, fetchImpl, ...(sleep ? { sleep } : {}), hours: 24,
     regional: [...new Set(rules.filter(x => !x.global).flatMap(x => x.events))], global: [...new Set(rules.filter(x => x.global).flatMap(x => x.events))] });
+  if (r.blocked) { for (const x of rules) run(x, { state: 'off', message: 'CloudTrail event history is turned off for this AWS account by an organization service control policy (on the AWS Free plan some services stay off until you upgrade the plan).' }); return; }
   if (r.errors.length) envelope.errors.push(...r.errors.map(e => `CloudTrail: ${e}`));
   if (r.denied) { for (const x of rules) run(x, { state: 'permission', message: `The c360-collector IAM user cannot call ${PERMISSION.aws}. Run ${AWS_SETUP} -Apply on the Docker host.` }); return; }
   const hits = r.events.map(hitFromCloudTrail).filter(Boolean);

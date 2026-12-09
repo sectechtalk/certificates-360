@@ -3,6 +3,12 @@
 :root { --accent: #a8236f; --accent-strong: #a8236f; --accent-soft: #fbe6f1; --accent-ink: #ffffff; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --accent: #f08cc4; --accent-strong: #b52a7a; --accent-soft: #3a1830; --accent-ink: #ffffff; } }
 :root[data-theme="dark"] { --accent: #f08cc4; --accent-strong: #b52a7a; --accent-soft: #3a1830; --accent-ink: #ffffff; }
+/* Certificates 360 palette: page, panel, line, text and table-stripe colours tinted toward the magenta accent, so no two 360 apps
+   share a background. Generated in OKLCH from the accent hue. Text and status colours keep 4.5:1 (WCAG AA) on --bg, --surface,
+   --surface-2 and both table stripes, and the accent keeps 4.5:1 on --bg and the panels, in light and dark. Table in the PR (2026-12-05). */
+:root{--bg:#fdeef4;--surface:#fffbfd;--surface-2:#fae9f0;--line:#e7d2db;--fg:#291820;--muted:#6f5762;--code-bg:#f9eaf0;--row-odd:#f8e8ef;--row-even:#f4e0e9}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1c0f15;--surface:#26171e;--surface-2:#2f1e26;--line:#402c35;--fg:#efe2e8;--muted:#bfa4af;--code-bg:#201319;--row-odd:#2d1c24;--row-even:#35222b}}
+:root[data-theme="dark"]{--bg:#1c0f15;--surface:#26171e;--surface-2:#2f1e26;--line:#402c35;--fg:#efe2e8;--muted:#bfa4af;--code-bg:#201319;--row-odd:#2d1c24;--row-even:#35222b}
 
 * { box-sizing: border-box; }
 [hidden] { display:none !important; }
@@ -258,3 +264,4 @@ dl.evidence dd { margin:0; overflow-wrap:anywhere; }
 }
 @media (max-width: 680px) { .rail-toggle { display:none; } .fav-bar[hidden] + .guide-wrap { padding-top:16px; } .fav-bar { padding-left:16px; padding-right:16px; } .fav-toggle-text { display:none; } }
 @media (forced-colors: active) { .fav-chip[aria-current="page"], .fav-side [aria-current="page"], .fav-toggle[aria-pressed="true"] { outline:2px solid Highlight; outline-offset:-2px; } }
+a.btn { display:inline-block; padding:6px 14px; border:1px solid var(--line); border-radius:6px; text-decoration:none; }

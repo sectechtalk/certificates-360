@@ -126,7 +126,11 @@ test('host collector: secrets source registered, reads names only, and the Windo
   assert.doesNotMatch(code, /Get-Secret\s/, 'never calls Get-Secret');
   assert.doesNotMatch(code, /Get-Content (?!\$envFile)|ReadAll|\[IO\.File\]::Read/, 'never opens a secret file (only .env)');
   assert.match(readFileSync(new URL('../collectors/Invoke-C360Collect.ps1', import.meta.url), 'utf8'), /'servicenow', 'secrets'/);
-  assert.match(readFileSync(new URL('../scripts/Initialize-C360Host.ps1', import.meta.url), 'utf8'), /-Source windows,servicenow,secrets/);
+  const init = readFileSync(new URL('../scripts/Initialize-C360Host.ps1', import.meta.url), 'utf8');
+  assert.match(init, /'windows,servicenow,secrets'/);
+  // C360_SERVICENOW=off drops ServiceNow but the secrets list still runs.
+  assert.match(init, /\$snOff\) \{ 'windows,secrets' \}/);
+  assert.match(init, /-Source \$sources /);
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(html, /href="#secrets" data-tab="secrets"><span data-nav-icon="key-round"><\/span>Secrets</);
   assert.match(readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'), /TAB_ALIASES = \{ entra: 'secrets' \}/);

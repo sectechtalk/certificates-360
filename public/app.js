@@ -35,6 +35,7 @@ async function load() {
   await loadAdcsExtras();
   await loadDetections();
   await loadRisk();
+  await loadPqc();
   try { state.collect = await (await fetch('/api/collect')).json(); } catch { state.collect = null; }
   $('generated').textContent = `Built ${new Date(state.inv.generatedAt).toLocaleString()}`;
   const providers = Object.keys(state.inv.summary.byProvider || {}).sort();
@@ -606,7 +607,7 @@ function renderAdcs() {
   const forestCol = many ? [{ key: 'forest', label: 'Forest', values: r => r.forest }] : [];
   const evidence = [el('a', { href: '/api/adcs/evidence.json', download: '' }, 'Download SOC 2 evidence (JSON with SHA-256)'), ' · ', el('a', { href: '/api/adcs/evidence.csv', download: '' }, 'CSV')];
   const header = many
-    ? el('div', { class: 'small pad' }, el('p', {}, `${a.forests.length} forests audited. Read-only: nothing on any CA was changed. `, ...evidence),
+    ? el('div', { class: 'small pad' }, el('p', {}, `${new Set(a.forests.map(f => f.name)).size} forest(s), ${a.forests.length} CA servers audited. Read-only: nothing on any CA was changed. `, ...evidence),
       ...a.forests.map(f => el('p', {}, `Forest ${f.name}: last audit ${new Date(f.collectedAt).toLocaleString()} by ${f.host}${f.collectedFrom ? ` (read on ${f.collectedFrom})` : ''}. CAs: ${caList(a.cas.filter(c => c.forest === f.name))}.`)))
     : el('p', { class: 'small pad' }, `Last audit: ${new Date(s.collectedAt).toLocaleString()} by ${s.host}${a.collectedFrom ? ` (read on ${a.collectedFrom})` : ''}. Forest ${s.forest || 'unknown'}: ${caList(a.cas)}. Read-only: nothing on the CA was changed. `, ...evidence);
   return el('div', {},
@@ -622,6 +623,7 @@ function renderAdcs() {
       { key: 'who', label: 'Who can use it', values: f => f.principals || '' },
       { key: 'pub', label: 'Live', values: f => (f.published ? 'yes' : 'no, not published') }
     ], showAdcsFinding, s.findings ? 'No findings match.' : 'No attack paths found. Keep the audit running: a template change can open one.'),
+    ...locksmithSection(a, q, forestCol),
     el('h2', { class: 'pad' }, 'NTLM relay mitigations (KB5005413) and CA settings'),
     grid('adcs-controls', controls, [
       { key: 'status', label: 'Status', values: c => CONTROL_STATUS[c.status][0], sort: c => CONTROL_ORDER[c.status], cell: controlBadge },
@@ -642,6 +644,40 @@ function renderAdcs() {
       { key: 'enroll', label: 'Enroll', values: t => (t.enroll.length ? t.enroll.map(p => p.label) : ['admins only']), cell: t => el('span', { class: 'small' }, t.enroll.map(p => p.label).join(', ') || 'admins only') }
     ], showAdcsTemplate, 'No templates match.'),
     el('p', { class: 'small pad' }, 'Not checked from here: domain controller certificate mapping (StrongCertificateBindingEnforcement, ESC9/ESC10), LDAP signing and channel binding, and the registry and IIS settings of CAs the audit does not run on (only their Active Directory objects are read). To audit another CA or forest, add it on the AD CS targets page.'));
+}
+// Locksmith cross-check: Locksmith (free, third party) runs in Mode 2 inside the CA after the c360 audit; each row says
+// whether both tools agree on an attack path. c360 never runs Locksmith's fix mode.
+const LSM_STATUS = { agree: ['Both agree', 'g-ok'], 'locksmith-only': ['Locksmith only', 'g-warn'], 'c360-only': ['c360 only', 'g-info'], 'not-compared': ['One tool checks this', ''] };
+const LSM_ORDER = { 'locksmith-only': 0, 'c360-only': 1, agree: 2, 'not-compared': 3 };
+function locksmithSection(a, q, forestCol) {
+  const runs = a.locksmith || [];
+  const head = el('h2', { class: 'pad' }, 'Locksmith cross-check');
+  if (!runs.length) return [head, el('p', { class: 'small pad' }, 'No Locksmith result in the last audit. The next audit runs it once the AD CS audit script on ', state.hostName, ' has Locksmith: ', el('code', {}, 'pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1 -GetLocksmith'), ' ', copyButton('pwsh -File .\\tools\\Invoke-C360AdcsAudit.ps1 -GetLocksmith'))];
+  const lines = runs.map(r => el('p', { class: r.ran ? 'small pad' : 'small pad s-Expiring' },
+    `${r.ca || r.forest || 'CA'}: `, r.ran
+      ? `Locksmith ${r.version || ''}${r.commit ? ` (commit ${r.commit})` : ''} ran in Mode 2 (read-only) on ${r.computer || 'the CA'}. ${r.summary.locksmithIssues} Locksmith issue(s): ${r.summary.agree} agree with c360, ${r.summary.locksmithOnly} Locksmith only, ${r.summary.c360Only} c360 only.`
+      : (r.reason || 'Locksmith did not run.')));
+  const rows = runs.flatMap(r => r.rows.map(x => ({ ...x, forest: r.forest, ca: r.ca })))
+    .filter(r => q([r.forest, r.status, r.esc, r.object, r.locksmith, r.c360].join(' ')));
+  if (!runs.some(r => r.ran)) return [head, ...lines];
+  return [head, ...lines,
+    grid('adcs-locksmith', rows, [
+      { key: 'status', label: 'Agreement', values: r => LSM_STATUS[r.status][0], sort: r => LSM_ORDER[r.status], cell: r => badge(LSM_STATUS[r.status][0], LSM_STATUS[r.status][1]) },
+      { key: 'esc', label: 'Attack path', values: r => r.esc, sort: r => r.esc.replace(/\d+/, d => d.padStart(2, '0')) },
+      ...forestCol,
+      { key: 'object', label: 'Template or CA', values: r => r.object || '' },
+      { key: 'ls', label: 'Locksmith says', values: r => r.locksmith || '', cell: r => el('span', { class: 'small' }, r.locksmith || '–') },
+      { key: 'risk', label: 'Locksmith risk', values: r => r.risk || '' },
+      { key: 'c360', label: 'c360 says', values: r => r.c360 || '', cell: r => el('span', { class: 'small' }, r.c360 || '–') }
+    ], showLocksmithRow, 'No cross-check rows match.')];
+}
+function showLocksmithRow(r) {
+  const hint = { agree: 'Both tools report this attack path on this object.', 'locksmith-only': 'Locksmith reports this and c360 does not. Check the object: Locksmith may check something c360 does not (for example ESC17), or match more broadly.',
+    'c360-only': 'c360 reports this and Locksmith does not. Open the c360 finding for the evidence.', 'not-compared': 'Only one of the two tools checks this, so there is nothing to compare.' }[r.status];
+  detail(`${r.esc}: ${r.object || ''}`, [['Agreement', badge(LSM_STATUS[r.status][0], LSM_STATUS[r.status][1])], ['Forest', r.forest], ['What it means', hint],
+    ['Locksmith says', r.locksmith], ['Locksmith risk', r.risk], ['c360 says', r.c360],
+    ['Locksmith', el('a', { href: 'https://github.com/jakehildreth/Locksmith', target: '_blank', rel: 'noopener noreferrer' }, 'github.com/jakehildreth/Locksmith')]],
+  [el('p', { class: 'small' }, 'c360 runs Locksmith only in Mode 2 (find and list). It never runs Locksmith\'s fix mode.')]);
 }
 function showAdcsFinding(f) {
   detail(`${f.esc}: ${f.title}`, [
@@ -761,7 +797,7 @@ function renderAdcsHealth() {
   const checks = a.health.checks.filter(c => matches([c.forest, c.ca, c.title, c.detail].join(' ')));
   return el('div', {},
     ...a.health.forests.map(f => el('div', { class: 'pad' },
-      el('h2', {}, `${f.forest}: CA hierarchy`),
+      el('h2', {}, `${f.forest}${a.health.forests.filter(x => x.forest === f.forest).length > 1 && f.ca ? ` (${f.ca})` : ''}: CA hierarchy`),
       el('p', { class: 'small' }, f.ca ? `Audited CA: ${f.ca} (${f.type || 'type unknown'}). Key storage: ${f.keyProvider || 'unknown'}${f.keyStorage ? ` (${f.keyStorage})` : ''}. CRL schedule: ${f.crlSchedule || 'unknown'}.${f.maxIssuedDays ? ` Longest issued validity: ${f.maxIssuedDays} days.` : ''} Read ${new Date(f.collectedAt).toLocaleString()}.`
         : 'Only Active Directory was read in this forest (no CA registry): add the CA itself as a target to see its health.'),
       f.hierarchy.length ? hierarchyTree(f.hierarchy) : el('p', { class: 'small' }, 'No CA certificates found in Active Directory.'),
@@ -951,6 +987,153 @@ function showRisk(i) {
     ['Note', i.note], ['Exact fix', i.fix]],
   [el('p', {}, linkButton(`Open ${RISK_PAGE[i.area] === 'adcsfindings' ? 'Findings and audit report' : i.area === 'Detections' ? 'Detections' : i.area === 'Certificate expiry' ? 'Expiry' : 'Posture'} to work on it`, () => go(RISK_PAGE[i.area]))),
     el('p', { class: 'small' }, 'This page only reads. Owners, status and notes are set where the item lives: AD CS findings on Findings and audit report, alerts on Detections; certificate items close when the certificate is renewed or fixed.')]);
+}
+
+// ---- PQC readiness: providers and TLS services against the NSA PQC advisory (PP-26-4956) and CNSA 2.0 (server/pqc.mjs).
+// The live check only sends TLS ClientHellos; it runs daily on the server and on "Run the PQC check now".
+const LEVEL_CLASS = { 'CNSA 2.0 ready': 'g-ok', 'Post-quantum hybrid': 'g-info', Classical: 'g-warn', Legacy: 'g-bad', 'No answer': '', 'Not checked': '' };
+const CLASS_BADGE = { cnsa2: 'g-ok', pqc: 'g-info', cnsa1: 'g-warn', legacy: 'g-bad', unknown: '' };
+async function loadPqc() {
+  try { const r = await fetch('/api/pqc'); state.pqc = r.ok ? await r.json() : null; } catch { state.pqc = null; }
+}
+function pqcTiles() {
+  const s = state.pqc?.summary;
+  if (!s) { $('tiles').replaceChildren(tile('–', 'PQC readiness did not load')); return; }
+  $('tiles').replaceChildren(tile(`${s.checked} of ${s.endpoints}`, 'TLS endpoints checked'), tile(s.cnsa2, 'CNSA 2.0 ready (ML-KEM-1024)', s.cnsa2 ? 'ok' : ''),
+    tile(s.hybrid, 'Post-quantum hybrid (ML-KEM-768)', s.hybrid ? 'info' : ''), tile(s.classical, 'Classical only (no ML-KEM)', s.classical ? 'warn' : ''),
+    tile(s.legacy, 'Legacy (TLS 1.0/1.1 or broken suites)', s.legacy ? 'bad' : ''), tile(`${s.providersPqc} of ${s.providers}`, 'Providers that can issue ML-DSA-87'),
+    tile(s.belowCnsa1, 'Certificates below CNSA 1.0 (RSA 2048, P-256)', s.belowCnsa1 ? 'warn' : ''), tile(s.caBelowRule, 'CA keys below RSA 3072 / P-384', s.caBelowRule ? 'warn' : ''));
+}
+const levelBadge = l => badge(l, LEVEL_CLASS[l] || '');
+const classBadge = (c, label) => badge(label || state.pqc?.classLabels?.[c] || c, CLASS_BADGE[c] || '');
+const kx = r => (r?.groups || []).filter(g => /MLKEM|Kyber/i.test(g)).join(', ') || (r?.reachable ? 'none' : '');
+const protos = r => (r?.reachable ? Object.entries(r.versions || {}).filter(([, on]) => on).map(([v]) => v.replace('TLS ', '')).sort().join(', ') : '');
+function pqcEndpointRows(e) {
+  const r = e.result;
+  return [['Endpoint', `${e.host}:${e.port}${e.label ? ` (${e.label})` : ''}`], ['Readiness', levelBadge(e.level)], ['Checked', r?.checkedAt ? new Date(r.checkedAt).toLocaleString() : 'not yet'],
+    ['Protocols', protos(r) || null], ['Key exchange groups (TLS 1.3)', (r?.groups || []).join(', ') || null], ['TLS 1.3 suites', (r?.suites13 || []).join(', ') || null],
+    ['TLS 1.2 suites', (r?.suites12 || []).join(', ') || null], ['Server certificate', r?.certificate ? `${r.certificate.keyAlgorithm}, ${r.certificate.subject}, issued by ${r.certificate.issuer}` : null]];
+}
+const findingList = f => el('ul', {}, f.map(x => el('li', {}, badge(x.sev === 'ok' ? 'OK' : x.sev === 'bad' ? 'Fix now' : x.sev === 'warn' ? 'Plan' : 'Note', `g-${x.sev}`), ' ', x.text)));
+function showPqcEndpoint(e) { detail(`${e.host}:${e.port}`, pqcEndpointRows(e), [el('h3', {}, 'Against the NSA advisory'), findingList(e.findings)]); }
+function showPqcProvider(p) {
+  const rd = p.readiness;
+  detail(p.name, [['Kind', p.kind], ['In use here', p.inUse ? 'yes' : p.off ? 'collector off (no account connected)' : 'no'],
+    ['Can issue (classical)', el('span', {}, p.classical.map(a => [classBadge(classOf(a), a), ' ']))],
+    ['Can issue or hold (post-quantum)', p.pqc.length ? el('span', {}, p.pqc.map(a => [classBadge(classOf(a), a), ' '])) : 'nothing yet'],
+    ['Post-quantum status', p.pqcStatusLabel], ['Vendor notes', p.pqcNote], ['Best option for NSA', classBadge(rd.best, rd.bestLabel)],
+    ['Issued here, by key', rd.issuedAlgorithms.length ? el('span', {}, rd.issuedAlgorithms.map(a => [classBadge(a.cls, `${a.alg}: ${a.n}`), ' '])) : null],
+    ['Keys held (HSM)', (p.heldKeys || []).length ? el('span', {}, p.heldKeys.map(a => [classBadge(a.cls, `${a.alg}: ${a.n}`), ' '])) : null],
+    ['CA keys', (p.caKeys || []).length ? el('div', {}, p.caKeys.map(n => el('div', {}, `${n.role || 'CA'} ${n.name}: ${n.alg || 'unknown'}${n.offline ? ' (offline)' : ''} `, classBadge(classOf(n.alg))))) : null],
+    ['Source', el('a', { href: p.source, target: '_blank', rel: 'noopener noreferrer' }, `${p.source} (checked ${state.pqc.catalogChecked})`)]],
+  [el('h3', {}, 'Against the NSA advisory'), findingList(rd.findings.length ? rd.findings : [{ sev: 'ok', text: 'Nothing to act on from this provider\'s catalog and inventory.' }]),
+    el('h3', {}, 'Endpoints'), p.endpoints.length ? el('div', {}, p.endpoints.map(e => el('div', {}, linkButton(`${e.host}:${e.port}`, () => showPqcEndpoint(e)), ' ', levelBadge(e.level), ` ${protos(e.result)}`))) : el('p', { class: 'small' }, p.endpointNote || 'No endpoint to check.')]);
+}
+// Same classes as server/pqc.mjs classifyAlgorithm, for badges on catalog entries.
+function classOf(alg) {
+  const a = String(alg || '').toUpperCase().replace(/_/g, '-');
+  if (/ML-?DSA-?87|ML-?KEM-?1024|\bLMS\b|XMSS/.test(a)) return 'cnsa2';
+  if (/ML-?DSA|ML-?KEM|SLH-?DSA/.test(a)) return 'pqc';
+  const rsa = a.match(/^RSA\D*(\d+)/);
+  if (rsa) return Number(rsa[1]) >= 3072 ? 'cnsa1' : 'legacy';
+  if (/P-?384|P-?521/.test(a)) return 'cnsa1';
+  return a ? 'legacy' : 'unknown';
+}
+// Safe TLS cipher suites and key exchange groups, scored from public guidelines (content and scoring in ciphers.js).
+const SAFETY_CLASS = { Best: 'g-ok', Good: 'g-info', Acceptable: 'g-warn', 'Only if needed': 'g-bad' };
+function pqcCipherTables() {
+  const C = window.C360_CIPHERS;
+  if (!C) return [el('div', { class: 'empty' }, 'Cipher table did not load (ciphers.js).')];
+  const src = k => C.SOURCES.find(x => x.key === k);
+  const scoreCols = [
+    { key: 'score', label: 'Safety score', values: x => String(C.score(x)), num: true, sort: x => C.score(x) },
+    { key: 'band', label: 'Rating', values: x => C.band(C.score(x)), sort: x => C.score(x), cell: x => badge(C.band(C.score(x)), SAFETY_CLASS[C.band(C.score(x))]) }
+  ];
+  const sourceCols = ['iana', 'mozilla', 'nist', 'bsi', 'cnsa'].map(k => ({ key: k, label: src(k).label, values: x => String(x[k]), sort: x => C.POINTS[k][String(x[k])] }));
+  const suites = C.SUITES.filter(x => matches([x.name, x.enc, x.kx, x.auth].join(' ')));
+  const groups = C.GROUPS.filter(x => matches([x.name, x.type].join(' ')));
+  return [
+    el('h2', { class: 'pad' }, 'Safe TLS cipher suites, scored'),
+    el('p', { class: 'small pad' }, 'Every TLS 1.3 and TLS 1.2 cipher suite with forward secrecy that at least one of the sources below still recommends. Suites without forward secrecy (RSA key transport), with SHA-1, 3DES, RC4 or CBC with SHA-1 are left out: no source in this list recommends them.'),
+    grid('pqc-ciphers', suites, [
+      { key: 'name', label: 'Cipher suite', values: x => x.name, cell: x => el('span', {}, el('code', {}, x.name), el('div', { class: 'small' }, x.code)) },
+      { key: 'tls', label: 'TLS', values: x => x.tls },
+      ...scoreCols,
+      { key: 'kx', label: 'Key exchange', values: x => x.kx },
+      { key: 'auth', label: 'Authentication', values: x => x.auth },
+      { key: 'enc', label: 'Encryption', values: x => x.enc },
+      { key: 'bits', label: 'Key bits', values: x => String(x.bits), num: true, sort: x => x.bits },
+      { key: 'aead', label: 'AEAD', values: x => (x.aead ? 'yes' : 'no') },
+      ...sourceCols,
+      { key: 'ssllabs', label: src('ssllabs').label, values: x => String(C.POINTS.ssllabs[x.bits]), num: true, sort: x => C.POINTS.ssllabs[x.bits] }
+    ], null, 'No cipher suites match.'),
+    el('h2', { class: 'pad' }, 'Key exchange groups, scored'),
+    el('p', { class: 'small pad' }, 'The group decides whether a TLS 1.3 connection is quantum-safe: only the ML-KEM groups are. The classical groups score high because they are safe today against classical attackers; they are not safe against a future quantum computer ("harvest now, decrypt later").'),
+    grid('pqc-groups', groups, [
+      { key: 'name', label: 'Group', values: x => x.name, cell: x => el('span', {}, el('code', {}, x.name), el('div', { class: 'small' }, `IANA ${x.code}`)) },
+      { key: 'type', label: 'Type', values: x => x.type },
+      { key: 'qs', label: 'Quantum-safe', values: x => (x.quantumSafe ? 'yes' : 'no'), cell: x => badge(x.quantumSafe ? 'yes' : 'no', x.quantumSafe ? 'g-ok' : 'g-warn') },
+      ...scoreCols,
+      ...sourceCols
+    ], null, 'No groups match.'),
+    el('div', { class: 'pad' },
+      el('p', { class: 'small' }, C.NOTE),
+      el('h3', {}, 'Sources'),
+      el('ul', {}, C.SOURCES.map(x => el('li', {}, el('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, x.label), `: ${x.what}`))))
+  ];
+}
+function renderPqc() {
+  const v = state.pqc;
+  if (!v) return el('div', { class: 'empty' }, 'PQC readiness did not load. Press Refresh.');
+  const run = el('button', { type: 'button', onclick: e => withBusy(e.currentTarget, 'Checking TLS endpoints…', async () => {
+    const r = await fetch('/api/pqc/scan', { method: 'POST', headers: { 'X-C360-Request': '1' } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    state.pqc = await r.json(); render();
+  }) }, 'Run the PQC check now');
+  const providers = v.providers.filter(p => matches([p.name, p.kind, p.pqcStatusLabel, ...p.endpoints.map(e => e.host)].join(' ')));
+  const services = v.services.filter(e => matches([e.host, e.label, e.level].join(' ')));
+  const worstLevel = p => (p.endpoints.length ? p.endpoints.map(e => e.level).sort((a, b) => v.levels.indexOf(b) - v.levels.indexOf(a))[0] : 'Not checked');
+  return el('div', {},
+    el('div', { class: 'pad' },
+      el('p', {}, 'Scored against the NSA advisory ', el('a', { href: v.advisory.url, target: '_blank', rel: 'noopener noreferrer' }, `${v.advisory.id} "${v.advisory.title}"`), ` (${v.advisory.published}) and CNSA 2.0. `,
+        v.scannedAt ? `Last live TLS check ${new Date(v.scannedAt).toLocaleString()}. ` : 'No live TLS check yet. ', run),
+      el('h2', {}, 'Deadlines'),
+      simpleTable(['Date', 'Days left', 'What', 'Source'], (v.deadlines || []).map(d => [d.date, d.daysLeft, d.what, d.source])),
+      el('p', { class: 'small' }, 'For high-value and high-impact systems. Classical-only 256-bit curves (P-256, X25519, Ed25519) are graded Warn since the 2026-12-02 ONCD/NSA/CISA statement on newly found weaknesses; ML-KEM hybrids keep their grade.'),
+      el('h2', {}, 'The six NSA actions and where c360 helps'),
+      simpleTable(['#', 'NSA action', 'In c360'], v.actions.map(a => [a.n, a.title, a.c360]))),
+    el('h2', { class: 'pad' }, 'Certificate providers'),
+    el('p', { class: 'small pad' }, 'Every column header is a dropdown: sort, search its values and tick the ones to show. Columns with several values per provider (key types, algorithms, endpoints) list each value on its own, so you can pick, for example, every provider that can issue ML-DSA-87.'),
+    grid('pqc-providers', providers, [
+      { key: 'name', label: 'Provider', values: p => p.name },
+      { key: 'kind', label: 'Kind', values: p => p.kind },
+      { key: 'use', label: 'In use', values: p => (p.inUse ? 'yes' : 'off') },
+      { key: 'classical', label: 'Classical key types', values: p => p.classical, cell: p => p.classical.join(', '), sort: p => p.classical.length },
+      { key: 'strongest', label: 'Strongest classical', values: p => p.classical.filter(a => classOf(a) === 'cnsa1'), cell: p => p.classical.filter(a => classOf(a) === 'cnsa1').join(', ') || p.classical.join(', ') },
+      { key: 'pqc', label: 'Post-quantum it can issue', values: p => (p.pqc.length ? p.pqc : ['none yet']), cell: p => p.pqc.join(', ') || 'none yet', sort: p => p.pqc.length },
+      { key: 'status', label: 'PQC status', values: p => p.pqcStatusLabel },
+      { key: 'best', label: 'Best for NSA', values: p => p.readiness.bestLabel || '', sort: p => ['unknown', 'legacy', 'cnsa1', 'pqc', 'cnsa2'].indexOf(p.readiness.best), cell: p => classBadge(p.readiness.best, p.readiness.bestLabel) },
+      { key: 'issued', label: 'Issued here below CNSA 1.0', values: p => String(p.readiness.issuedClasses.legacy || 0), num: true, sort: p => p.readiness.issuedClasses.legacy || 0 },
+      { key: 'tls', label: 'Endpoint TLS', values: p => worstLevel(p), sort: p => v.levels.indexOf(worstLevel(p)), cell: p => levelBadge(worstLevel(p)) },
+      { key: 'kx', label: 'ML-KEM on endpoint', values: p => [...new Set(p.endpoints.flatMap(e => kx(e.result).split(', ')).filter(Boolean))], cell: p => p.endpoints.map(e => kx(e.result)).filter(Boolean).join('; ') },
+      { key: 'source', label: 'Vendor source', values: p => { try { return new URL(p.source).hostname; } catch { return ''; } } }
+    ], showPqcProvider, 'No providers match.'),
+    el('h2', { class: 'pad' }, 'TLS services (from the TLS sweep and pqc.endpoints)'),
+    grid('pqc-services', services, [
+      { key: 'target', label: 'Service', values: e => `${e.host}:${e.port}` },
+      { key: 'name', label: 'Certificate name', values: e => e.label },
+      { key: 'level', label: 'Readiness', values: e => e.level, sort: e => v.levels.indexOf(e.level), cell: e => levelBadge(e.level) },
+      { key: 'proto', label: 'Protocols', values: e => protos(e.result) },
+      { key: 'kx', label: 'ML-KEM groups', values: e => kx(e.result) },
+      { key: 'cert', label: 'Certificate key', values: e => e.result?.certificate?.keyAlgorithm || '' }
+    ], showPqcEndpoint, 'No TLS services yet: the TLS sweep has not found any, or none match.'),
+    ...pqcCipherTables(),
+    el('h2', { class: 'pad' }, 'Every certificate by NSA class'),
+    el('div', { class: 'pad' }, simpleTable(['Class', 'Certificates', 'What to do'], [
+      [classBadge('cnsa2'), v.classes.cnsa2, 'Done: ML-DSA-87.'], [classBadge('pqc'), v.classes.pqc, 'Post-quantum; move to ML-DSA-87 where CNSA 2.0 applies.'],
+      [classBadge('cnsa1'), v.classes.cnsa1, 'NSA interim (RSA 3072+, P-384): replace with ML-DSA-87 as providers and clients allow.'],
+      [classBadge('legacy'), v.classes.legacy, 'Below CNSA 1.0 (RSA 2048, P-256): reissue at RSA 3072+ or P-384 at the next renewal; owners and dates are on Posture and Expiry.'],
+      [classBadge('unknown'), v.classes.unknown, 'Key algorithm not reported by the source.']])));
 }
 
 // ---- Detections: hunting rules for certificate, private key and app credential abuse, mapped to MITRE ATT&CK.
@@ -1306,21 +1489,21 @@ function showKey(k) {
   ]);
 }
 
-const ADCS_TABS = ['adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'detections', 'risk'];
-const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'detections', 'adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'risk', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
+const ADCS_TABS = ['adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'detections', 'risk', 'pqc'];
+const INVENTORY_TABS = ['expiry', 'posture', 'discovery', 'secrets', 'detections', 'adcs', 'adcsissued', 'adcshealth', 'adcsfindings', 'adcstargets', 'risk', 'pqc', 'issued', 'hsm', 'allocations', 'collectors', 'revocations', 'renewals'];
 function render() {
   if (!state.inv) return;
   document.querySelectorAll('.side [data-tab]').forEach(b => { if (b.dataset.tab === state.tab) { b.setAttribute('aria-current', 'page'); $('page-title').textContent = b.textContent; } else b.removeAttribute('aria-current'); });
   const t = state.tab, certTab = t === 'issued' || t === 'allocations' || t === 'expiry' || t === 'posture', inventoryTab = INVENTORY_TABS.includes(t);
   $('tiles').hidden = $('filters').hidden = !inventoryTab;
-  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (t === 'adcsissued') adcsIssuedTiles(); else if (t === 'adcshealth') adcsHealthTiles(); else if (t === 'adcsfindings') adcsFindingsTiles(); else if (t === 'adcstargets') adcsTargetsTiles(); else if (t === 'detections') detectionTiles(); else if (t === 'risk') riskTiles(); else if (inventoryTab) tiles();
+  if (t === 'expiry') expiryTiles(); else if (t === 'posture') postureTiles(); else if (t === 'discovery') discoveryTiles(); else if (t === 'revocations') revocationTiles(); else if (t === 'renewals') renewalTiles(); else if (t === 'secrets') secretsTiles(); else if (t === 'adcs') adcsTiles(); else if (t === 'adcsissued') adcsIssuedTiles(); else if (t === 'adcshealth') adcsHealthTiles(); else if (t === 'adcsfindings') adcsFindingsTiles(); else if (t === 'adcstargets') adcsTargetsTiles(); else if (t === 'detections') detectionTiles(); else if (t === 'risk') riskTiles(); else if (t === 'pqc') pqcTiles(); else if (inventoryTab) tiles();
   $('showDone').closest('.check').hidden = t !== 'expiry';
   $('sharedOnly').closest('.check').hidden = t !== 'allocations';
   $('status').disabled = $('hideCa').disabled = $('hidePlatform').disabled = $('source').disabled = !certTab;
   $('hsmStore').hidden = t !== 'hsm';
   for (const id of ['source', 'status']) $(id).hidden = t === 'secrets' || ADCS_TABS.includes(t);
   for (const id of ['hideCa', 'hidePlatform']) $(id).closest('.check').hidden = t === 'secrets' || ADCS_TABS.includes(t);
-  const pages = { newhire: renderNewHire, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, adcsissued: renderAdcsIssued, adcshealth: renderAdcsHealth, adcsfindings: renderAdcsFindings, adcstargets: renderAdcsTargets, detections: renderDetections, risk: renderRisk, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting };
+  const pages = { newhire: renderNewHire, start: renderStart, setup: renderSetup, feedback: renderFeedback, expiry: renderExpiry, posture: renderPosture, discovery: renderDiscovery, secrets: renderSecrets, adcs: renderAdcs, adcsissued: renderAdcsIssued, adcshealth: renderAdcsHealth, adcsfindings: renderAdcsFindings, adcstargets: renderAdcsTargets, detections: renderDetections, risk: renderRisk, pqc: renderPqc, issued: renderIssued, hsm: renderHsm, allocations: renderAllocations, requests: renderRequests, revocations: renderRevocations, renewals: renderRenewals, collectors: renderCollectors, certtest: renderCertTest, issuertest: renderIssuerTest, troubleshooting: renderTroubleshooting, pqcplan: renderPqcPlan };
   if ($('guide').dataset.tab !== t || state.guideStale) { $('guide').replaceChildren(pageGuide(t) || ''); $('guide').dataset.tab = t; state.guideStale = false; }
   $('view').replaceChildren(pages[t]());
 }
@@ -1558,5 +1741,58 @@ function renderTroubleshooting() {
       troubleTable(s.checks), ...troubleCommands(s.commands)));
   }
   wrap.append(el('h2', { class: 'trouble-gap' }, 'Not automated yet'), el('ul', {}, T.GAPS.map(g => el('li', {}, g))));
+  return wrap;
+}
+
+// ---- Hardening > Why not convert a CA to PQC (content in pqcplan.js; the CA table is live from AD CS health) ----
+function pqcPlanCas(P) {
+  const forests = state.inv.adcs?.health?.forests || [];
+  const seen = new Set(), rows = [];
+  for (const f of forests) for (const n of f.hierarchy || []) if (!seen.has(n.thumbprint)) { seen.add(n.thumbprint); rows.push({ ...n, forest: f.forest }); }
+  if (!rows.length) return el('p', { class: 'small' }, 'No AD CS data yet: add an AD CS target (Hardening > AD CS targets) to see your CAs here.');
+  const many = new Set(rows.map(r => r.forest)).size > 1;
+  return el('table', { class: 'nh-table' },
+    el('thead', {}, el('tr', {}, el('th', {}, 'CA'), many ? el('th', {}, 'Forest') : null, el('th', {}, 'Role'), el('th', {}, 'Key'), el('th', {}, 'Signature'), el('th', {}, 'Valid to'), el('th', {}, 'Can it go PQC?'))),
+    el('tbody', {}, rows.map(n => { const v = P.verdict(n);
+      return el('tr', {}, el('td', {}, linkButton(n.name, () => showCaNode(n))), many ? el('td', { class: 'small' }, n.forest) : null,
+        el('td', { class: 'small' }, n.role === 'root' ? (n.offline ? 'Offline root' : 'Root') : n.role === 'issuing' ? 'Issuing CA' : 'Intermediate'),
+        el('td', { class: 'small' }, `${n.keyAlgorithm || ''} ${n.keySize || ''}`.trim() || 'unknown'), el('td', { class: 'small' }, n.signatureAlgorithm || ''),
+        el('td', { class: 'small' }, n.notAfter ? day(n.notAfter) : ''),
+        el('td', {}, badge(v === 'pqc' ? 'PQC' : v === 'classical' ? 'Classical' : 'Unknown', v === 'pqc' ? 'g-ok' : v === 'classical' ? 'g-warn' : ''), ' ', el('span', { class: 'small' }, P.VERDICTS[v])));
+    })));
+}
+// ---------------- Feature requests ----------------
+// Owner, 2026-12-04: the Feature requests page in every 360 app. c360's sign-in is an ID token only, so it has no token
+// for the change-request service's API. This page opens that service's own Feature requests page (Remediation 360,
+// #feedback/<app name>) with Certificates 360 chosen. Anyone signed in there files a feature request or bug report as a
+// change request with their own sign-in: no role and no PIM activation. If it is not running, the new tab can't connect
+// and nothing typed is lost, because nothing has been typed yet.
+const FEEDBACK_URL = 'http://localhost:3660/#feedback/Certificates%20360';
+function renderFeedback() {
+  return el('div', { class: 'pad trouble-doc' },
+    el('h2', {}, 'Ask for a feature or report a bug'),
+    el('p', {}, 'Feature requests and bug reports for Certificates 360 are filed as change requests in Remediation 360 (r360), the same as for every other 360 app. Anyone signed in can file one: no role and no PIM activation. The ticket is filed with your own sign-in, so it shows who asked.'),
+    el('p', {}, el('a', { class: 'btn primary', id: 'feedback-open', href: FEEDBACK_URL, target: '_blank', rel: 'noopener' }, 'Open the ticket form in r360')),
+    el('p', { class: 'small' }, 'It opens in a new tab with Certificates 360 already chosen. If r360 asks you to sign in, use your work account; you come back to the form. What you type there is kept in that browser until it is filed. If the tab says it can\'t connect, r360 is not running on this computer: start it and try again.'));
+}
+
+function renderPqcPlan() {
+  const P = window.C360_PQCPLAN;
+  if (!P) return el('div', { class: 'empty' }, 'Page content did not load (pqcplan.js).');
+  const ext = s => el('a', { href: s, target: '_blank', rel: 'noopener noreferrer' }, 'Source');
+  const wrap = el('div', { class: 'pad trouble-doc' }, el('h2', {}, 'Why can\'t we just switch our existing CA to post-quantum?'),
+    el('p', {}, P.SUMMARY),
+    el('h2', { class: 'trouble-gap' }, 'Your CAs today'), pqcPlanCas(P),
+    el('h2', { class: 'trouble-gap' }, 'Why the existing CA cannot be converted'));
+  P.REASONS.forEach((r, i) => wrap.append(el('section', { id: `pqcplan-${r.id}`, class: 'trouble-step' },
+    el('h3', {}, `${i + 1}. ${r.title}`), el('p', {}, r.why), el('p', {}, el('strong', {}, 'What it means: '), r.result), el('p', { class: 'small' }, ext(r.source)))));
+  wrap.append(el('h2', { class: 'trouble-gap' }, 'The options'),
+    el('table', { class: 'trouble' }, el('thead', {}, el('tr', {}, el('th', {}, 'Option'), el('th', {}, 'Verdict'), el('th', {}, 'Why'))),
+      el('tbody', {}, P.OPTIONS.map(o => el('tr', {}, el('td', {}, el('strong', {}, o.option)), el('td', {}, badge(o.verdict, o.verdict === 'Recommended' ? 'g-ok' : o.verdict === 'Not possible' || o.verdict === 'Do not' ? 'g-bad' : 'g-warn')), el('td', { class: 'small' }, o.note))))),
+    el('h2', { class: 'trouble-gap' }, 'The plan that works: two hierarchies side by side'),
+    el('ol', {}, P.PLAN.map(s => el('li', {}, s))),
+    el('p', {}, 'Follow the move on ', linkButton('PQC readiness', () => go('pqc')), ' and the CA certificates on ', linkButton('CA hierarchy and health', () => go('adcshealth')), '.'),
+    el('h2', { class: 'trouble-gap' }, 'Sources'),
+    el('ul', {}, P.SOURCES.map(s => el('li', {}, el('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer' }, s.label)))));
   return wrap;
 }

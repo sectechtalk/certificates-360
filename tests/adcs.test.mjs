@@ -130,7 +130,10 @@ test('inventory: the newest adcsaudit envelope becomes inv.adcs and summary.adcs
 
 test('the collector script only reads: no AD writes, no registry or IIS changes, no remoting, PowerShell Direct only', () => {
   const ps = readFileSync(new URL('../tools/Invoke-C360AdcsAudit.ps1', import.meta.url), 'utf8');
-  const code = ps.replace(/<#[\s\S]*?#>/g, '').split('\n').filter(l => !/^\s*#/.test(l)).join('\n');
+  const code = ps.replace(/<#[\s\S]*?#>/g, '').split('\n').filter(l => !/^\s*#/.test(l)).join('\n')
+    // The only deletes allowed: c360's own Locksmith temp folder on the CA and a failed Locksmith download on the host.
+    .replace(/Remove-Item -LiteralPath \$dir -Recurse -Force -ErrorAction SilentlyContinue/g, '').replace(/Remove-Item -LiteralPath \$tmp -Force/g, '');
+  assert.match(code, /\$dir = Join-Path \(\[IO\.Path\]::GetTempPath\(\)\) \('c360-locksmith-' \+ \[guid\]::NewGuid/);
   for (const bad of [/CommitChanges/, /\.Put\(/, /Set-ItemProperty/, /New-ItemProperty/, /Remove-Item/, /-setreg/i, /appcmd[^\n]*\b(set|add|delete)\b/i,
     /Set-ADObject/, /Enter-PSSession/, /-ComputerName/, /Enable-PSRemoting/, /Restart-Service/, /Stop-Service/, /Start-VM/, /Get-Secret[^\n]*\|\s*Write/])
     assert.doesNotMatch(code, bad, `collector must not ${bad}`);
@@ -203,4 +206,25 @@ test('the CA computer account on its own enrollment object is not ESC5; another 
   const other = ace('CONTOSO\\WEB01$', sid(1106), 'GenericWrite');
   assert.deepEqual(run([], [goodCa({ aces: [DA, own] })]).findings.filter(f => f.esc === 'ESC5'), []);
   assert.equal(run([], [goodCa({ aces: [DA, own, other] })]).findings.filter(f => f.esc === 'ESC5')[0].principals, 'CONTOSO\\WEB01$');
+});
+
+test('two CAs in one forest: both CAs kept, forest-wide findings and templates counted once, ML-DSA OIDs named', () => {
+  const env = (at, from, caName, templates) => ({ schema: 'c360.envelope/1', collector: 'adcsaudit', host: 'HOST01', scope: from, collectedAt: at, certificates: [], keys: [],
+    adcs: { forest: { name: 'contoso.example', domains: ['contoso.example'] }, collectedFrom: from, templates,
+      cas: [goodCa({ name: 'Contoso CA', local: from === 'CA01', published: ['User'] }), goodCa({ name: 'Contoso PQC CA', dnsHostName: 'pqca01.contoso.example', local: from === 'PQCA01', published: ['PQC Web'] })],
+      pki: [{ subject: 'CN=Contoso PQC Root', issuer: 'CN=Contoso PQC Root', thumbprint: 'AB'.repeat(20), notBefore: '2026-12-03T00:00:00Z', notAfter: '2046-12-03T00:00:00Z',
+        keyAlgorithm: '2.16.840.1.101.3.4.3.19', keySize: 20736, signatureAlgorithm: '2.16.840.1.101.3.4.3.19', where: ['root'] }] } });
+  const templates = [tpl('User', { nameFlag: 1, aces: [DA, DU] }), tpl('PQC Web', { ekus: [SERVER] })];
+  const inv = buildInventory([env('2026-12-04T00:00:00Z', 'CA01', 'Contoso CA', templates), env('2026-12-04T00:05:00Z', 'PQCA01', 'Contoso PQC CA', templates)]);
+  const a = inv.adcs;
+  assert.equal(a.forests.length, 2, 'one entry per CA server');
+  assert.deepEqual(a.forests.map(f => f.collectedFrom).sort(), ['CA01', 'PQCA01']);
+  assert.equal(inv.summary.adcs.forests, 1, 'still one forest');
+  assert.equal(inv.summary.adcs.cas, 2);
+  assert.equal(inv.summary.adcs.templates, 2, 'templates counted once');
+  assert.equal(a.findings.filter(f => f.esc === 'ESC1').length, 1, 'forest-wide finding shown once');
+  assert.equal(new Set(a.findings.map(f => f.id)).size, a.findings.length);
+  assert.equal(new Set(a.controls.map(c => c.id)).size, a.controls.length);
+  const pq = a.health.forests.flatMap(f => f.hierarchy).find(n => /PQC Root/.test(n.name || ''));
+  assert.equal(pq?.keyAlgorithm, 'ML-DSA-87');
 });

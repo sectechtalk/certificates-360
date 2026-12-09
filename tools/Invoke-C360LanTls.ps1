@@ -12,7 +12,7 @@
     1. GoDaddy DNS: an A record <HostName> -> <Address> (your LAN address; only computers on that LAN can connect).
        It refuses to change an existing A or CNAME record that points somewhere else. The record is public DNS, so the
        name and the private address are visible to anyone who looks it up; nothing else about the network is.
-    2. Let's Encrypt certificate (EC P-256) through Posh-ACME with the GoDaddy DNS plugin (the same GoDaddy credential
+    2. Let's Encrypt certificate (EC P-384) through Posh-ACME with the GoDaddy DNS plugin (the same GoDaddy credential
        and Let's Encrypt account as tools/Invoke-C360PublicTls.ps1, read from the SecretManagement vault). Posh-ACME
        keeps its state in its normal folder, which c360 already reads, so the certificate also shows on the Expiry page.
     3. Copies it to C360_TLS_DIR (default local\tls) as cert.pem (with chain) and key.pem (readable by you, SYSTEM and
@@ -135,6 +135,9 @@ elseif ($Renew -or $CheckOnly) { Fail "DNS: A record $HostName missing" 'run -Ap
 else { Plan "add DNS A $HostName -> $Address at GoDaddy" }
 
 # ---------------- Let's Encrypt (Posh-ACME) ----------------
+# EC P-384 (CNSA 1.0, NSA PP-26-4956). An order made with another key type moves to P-384 at its next renewal:
+# Set-PAOrder cannot change the key type, so a due renewal of such an order is a new order with the same name.
+$LeKeyLength = 'ec-384'
 Set-PAServer LE_PROD
 $acct = Get-PAAccount
 if ($acct) { Pass "Let's Encrypt account $($acct.id) ($($acct.status))" }
@@ -145,13 +148,18 @@ else { Plan "create a Let's Encrypt account ($($Contact ?? 'pass -Contact'))" }
 function Get-Issued { try { Get-PACertificate -MainDomain $HostName -ErrorAction Stop } catch { $null } }
 $order = try { Get-PAOrder -MainDomain $HostName -ErrorAction Stop } catch { $null }
 $cert = Get-Issued
+if ($order -and $order.KeyLength -ne $LeKeyLength) { Log "      $($HostName): order key is $($order.KeyLength); it moves to EC P-384 at its next renewal" }
 if ($cert) { Log "      Posh-ACME has a certificate for $HostName to $($cert.NotAfter.ToString('yyyy-MM-dd')) (renewal from $(if ($order.RenewAfter) { ([datetime]$order.RenewAfter).ToString('yyyy-MM-dd') } else { '?' }))" }
 if (($Apply -or $Renew) -and $dnsOk -and $acct) {
     try {
         if (-not $order -or -not $cert) {
             Log "      requesting a certificate for $HostName from Let's Encrypt (DNS check takes 1-3 minutes)..."
-            $cert = New-PACertificate $HostName -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength 'ec-256' -Force -Verbose:$false
+            $cert = New-PACertificate $HostName -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength $LeKeyLength -Force -Verbose:$false
             Did "$($HostName): issued, expires $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+        } elseif ($order.KeyLength -ne $LeKeyLength -and ($Force -or -not $order.RenewAfter -or (Get-Date) -ge [datetime]$order.RenewAfter)) {
+            Log "      $($HostName): renewal due, key is $($order.KeyLength): new order on EC P-384 (DNS check takes 1-3 minutes)..."
+            $cert = New-PACertificate $HostName -Plugin $gdPlugin -PluginArgs $gdPluginArgs -CertKeyLength $LeKeyLength -Force -Verbose:$false
+            Did "$($HostName): renewed on EC P-384, expires $($cert.NotAfter.ToString('yyyy-MM-dd'))"
         } else {
             Set-PAOrder -MainDomain $HostName -Plugin $gdPlugin -PluginArgs $gdPluginArgs | Out-Null
             $new = Submit-Renewal -MainDomain $HostName -Force:$Force -WarningAction SilentlyContinue
@@ -159,7 +167,7 @@ if (($Apply -or $Renew) -and $dnsOk -and $acct) {
             $cert = Get-Issued
         }
     } catch { Fail "Let's Encrypt order failed: $($_.Exception.Message)" 'run again in 10 minutes; if it fails again, send this FAIL line' }
-} elseif (-not $cert -and -not ($Apply -or $Renew)) { Plan "issue a Let's Encrypt certificate for $HostName (DNS-01 via GoDaddy, EC P-256)" }
+} elseif (-not $cert -and -not ($Apply -or $Renew)) { Plan "issue a Let's Encrypt certificate for $HostName (DNS-01 via GoDaddy, EC P-384)" }
 
 # ---------------- install into C360_TLS_DIR ----------------
 function Hash($f) { if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash } }

@@ -21,7 +21,12 @@
       <div id="app-switcher" class="app-switcher" data-app="c-360"></div>
       <div id="fav-side" class="side fav-side" role="group" aria-label="Favorite pages" hidden></div>
       <div class="side">
-        <a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"></span>New hire</a>
+        <button type="button" class="nav-label" aria-expanded="true" data-section="new-hire"><span>New hire</span><span class="nav-chevron" aria-hidden="true"></span></button>
+        <a class="nav-item" href="#start" data-tab="start"><span data-nav-icon="compass"></span>Start here</a>
+        <a class="nav-item" href="#setup" data-tab="setup"><span data-nav-icon="rocket"></span>Project setup</a>
+        <a class="nav-item" href="#feedback" data-tab="feedback"><span data-nav-icon="bug"></span>Feature requests</a>
+        <button type="button" class="nav-label" aria-expanded="true" data-section="orientation"><span>Orientation</span><span class="nav-chevron" aria-hidden="true"></span></button>
+        <a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"></span>New hire guide</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="inventory"><span>Inventory</span><span class="nav-chevron" aria-hidden="true"></span></button>
         <a class="nav-item" href="#expiry" data-tab="expiry"><span data-nav-icon="calendar-clock"></span>Expiry</a>
         <a class="nav-item" href="#posture" data-tab="posture"><span data-nav-icon="gauge"></span>Posture</a>
@@ -38,6 +43,8 @@
         <a class="nav-item" href="#adcsfindings" data-tab="adcsfindings"><span data-nav-icon="clipboard-list"></span>Findings and audit report</a>
         <a class="nav-item" href="#adcstargets" data-tab="adcstargets"><span data-nav-icon="server"></span>AD CS targets</a>
         <a class="nav-item" href="#risk" data-tab="risk"><span data-nav-icon="activity"></span>Risk trend</a>
+        <a class="nav-item" href="#pqc" data-tab="pqc"><span data-nav-icon="lock-keyhole"></span>PQC readiness</a>
+        <a class="nav-item" href="#pqcplan" data-tab="pqcplan"><span data-nav-icon="book-open"></span>Why not convert a CA to PQC</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="detect"><span>Detect and respond</span><span class="nav-chevron" aria-hidden="true"></span></button>
         <a class="nav-item" href="#detections" data-tab="detections"><span data-nav-icon="siren"></span>Detections</a>
         <button type="button" class="nav-label" aria-expanded="true" data-section="changes"><span>Changes</span><span class="nav-chevron" aria-hidden="true"></span></button>
@@ -56,7 +63,7 @@
       <div class="context">
         <button id="nav-toggle" class="nav-toggle" type="button" aria-controls="rail" aria-expanded="false">Menu</button>
         <button id="rail-toggle" class="rail-toggle" type="button" aria-controls="rail" aria-expanded="true">Hide menu</button>
-        <h1 id="page-title">New hire</h1>
+        <h1 id="page-title">New hire guide</h1>
         <button id="fav-toggle" class="fav-toggle" type="button" aria-pressed="false">Add to favorites</button>
         <span id="generated" class="muted"></span>
         <span id="activity" class="activity" role="status" aria-live="polite" hidden></span>
@@ -85,7 +92,10 @@
   </div>
   <script src="busy.js"></script>
   <script src="troubleshooting.js"></script>
+<script src="pqcplan.js"></script>
+<script src="ciphers.js"></script>
   <script src="newhire.js"></script>
+  <script src="start.js"></script>
   <script src="pageguide.js"></script>
   <script src="app.js"></script>
 </body>

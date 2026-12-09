@@ -16,8 +16,8 @@ jobs:
   node:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -27,7 +27,7 @@ jobs:
   powershell-parse:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Parse every PowerShell script
         shell: pwsh
         run: |
@@ -41,49 +41,49 @@ jobs:
   secret-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      # gitleaks-action downloads to a fixed /tmp/gitleaks.tmp and refuses to overwrite it; a self-hosted runner keeps
-      # /tmp between jobs, so clear the previous job's copy first.
-      - name: Clear the previous gitleaks download
-        run: rm -f /tmp/gitleaks.tmp
-      - uses: gitleaks/gitleaks-action@v3
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The action keeps its gitleaks download in the temp folder; on a runner that outlives the job the next run
+          # finds a stale copy and fails. The runner's own temp folder is emptied for every job.
+          TMPDIR: ${{ runner.temp }}
           # The scan result is in the job log; the SARIF artifact upload fails on a runner whose HOME is outside the workspace.
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: false
   # The public-export scrub gate (tools/Export-C360Public.ps1, dry run on this checkout): no lab host names, private
   # addresses, e-mail addresses, GUIDs or keys may reach the public repo. The script and its deny list stay private,
   # so this job runs only in the private repo.
   export-gate:
-    if: github.repository == 'sectechtalk/c-360'
+    if: github.repository == 'sectechtalk/c360'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Scrub gate (dry run)
         shell: pwsh
         run: pwsh -NoProfile -File tools/Export-C360Public.ps1 -SourceDir .
-  # A fresh clone must start with fictional data and no secrets, no HSM and no .env (compose.demo.yaml).
-  # Own project name, container name, image tag and host port per run, so it can never replace or clash with a live
-  # c360 on the same Docker host; the checks run inside the demo container.
+  # A fresh clone must start with fictional data and no secrets, no HSM and no .env (the same settings as
+  # compose.demo.yaml). Plain docker commands (the 360-ci runners have the Docker CLI but no compose plugin), with its
+  # own container name and image tag per run, so it can never replace or clash with a live c360 on the same engine;
+  # the checks run inside the demo container.
   demo:
     runs-on: ubuntu-latest
     env:
-      COMPOSE_PROJECT_NAME: c360ci-demo-${{ github.run_id }}
       C360_DEMO_NAME: c360ci-demo-${{ github.run_id }}
       C360_DEMO_IMAGE: c360ci-demo:${{ github.run_id }}
-      C360_DEMO_PORT: "13360"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7 # the check below parses JSON with node on the runner
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0; the check below parses JSON with node on the runner
         with:
           node-version: 22
       - name: Start the demo container
-        run: docker compose -f compose.demo.yaml up -d --build
+        run: |
+          docker build -q -t "$C360_DEMO_IMAGE" .
+          docker run -d --name "$C360_DEMO_NAME" -e C360_DEMO=1 -e C360_HOST=HOST01 -e C360_COLLECT_MINUTES=0 -e C360_AUTH=demo "$C360_DEMO_IMAGE"
       - name: Check it answers with the demo data
         run: |
-          get() { docker compose -f compose.demo.yaml exec -T c360-demo node -e "fetch('http://127.0.0.1:3360$1').then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(e=>{console.error(e);process.exit(1)})"; }
+          get() { docker exec "$C360_DEMO_NAME" node -e "fetch('http://127.0.0.1:3360$1').then(r=>r.ok?r.text():Promise.reject(r.status)).then(t=>process.stdout.write(t)).catch(e=>{console.error(e);process.exit(1)})"; }
           for i in $(seq 1 60); do get /api/health >/dev/null 2>&1 && break; sleep 2; done
           get /api/health | grep -q '"hostName":"HOST01"'
           n=$(get /api/inventory | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>console.log(JSON.parse(d).certificates.length))')
@@ -91,9 +91,9 @@ jobs:
           get / | grep -q 'Certificates 360'
       - name: Container log
         if: always()
-        run: docker compose -f compose.demo.yaml logs --tail 50
+        run: docker logs --tail 50 "$C360_DEMO_NAME"
       - name: Stop
         if: always()
         run: |
-          docker compose -f compose.demo.yaml down --volumes
+          docker rm -f -v "$C360_DEMO_NAME" >/dev/null 2>&1 || true
           docker image rm "$C360_DEMO_IMAGE" >/dev/null 2>&1 || true

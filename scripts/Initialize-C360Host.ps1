@@ -19,6 +19,7 @@
      container can't: the Windows certificate stores and TPM on this PC, and the read-only ServiceNow revocation
      request import (its login is in this PC's SecretManagement vault), and the secrets inventory (names and locations
      of this user's vault secrets and secret files; never a value). It writes into <repo>\data\inbox.
+     C360_SERVICENOW=off in .env leaves ServiceNow out (and removes its last report from data\inbox).
   4. Registers "c360 host tests" (every minute): answers test requests from the dashboard's Certificate test page
      (certutil -verify -urlfetch, machine trust stores). Read-only.
   5. Creates data\inbox, data\csr and data\tests.
@@ -116,7 +117,15 @@ if (Test-Path $LunaLinuxClient) {
 
 $taskName = 'c360 windows collector'
 $pwsh = (Get-Command pwsh).Source
-$arg = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$Repo\collectors\Invoke-C360Collect.ps1`" -Source windows,servicenow,secrets -Inbox `"$Repo\data\inbox`""
+# C360_SERVICENOW=off in .env leaves ServiceNow out of the hourly task (for example while the developer instance is
+# disconnected) and removes its last report from the inbox, so the Revocations page and the checks stop showing a stale error.
+$snOff = "$($dotenv.C360_SERVICENOW)" -match '^(off|false|0|no)$'
+$sources = if ($snOff) { 'windows,secrets' } else { 'windows,servicenow,secrets' }
+if ($snOff) {
+    Step 'ServiceNow is off (C360_SERVICENOW=off in .env): not read; its last report is removed from data\inbox'
+    if ($Apply) { Get-ChildItem (Join-Path $Repo 'data\inbox') -Filter 'servicenow-*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force }
+}
+$arg = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$Repo\collectors\Invoke-C360Collect.ps1`" -Source $sources -Inbox `"$Repo\data\inbox`""
 Step "scheduled task '$taskName': hourly, as $env:USERNAME, only when signed in: $pwsh $arg"
 if ($Apply) {
     $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg

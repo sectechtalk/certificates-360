@@ -13,6 +13,7 @@
   --text-sm:.8125rem;   /* 13px: table cells, secondary text, nav items */
   --text-base:.875rem;  /* 14px: body, form fields, buttons */
   --text-md:1rem;       /* 16px: panel and card titles (h3) */
+  --text-rail-label:.9375rem; /* 15px: rail section headers, one step above the 13px rail links */
   --text-lg:1.25rem;    /* 20px: section titles (h2) */
   --text-xl:1.5rem;     /* 24px: page title (h1) */
   --text-2xl:1.875rem;  /* 30px: metric numbers */
@@ -29,7 +30,7 @@
    Light is the default; dark applies when the app sets data-theme="dark", or follows the OS when it sets neither. */
 :root{
   --bg:#f4f6f9;--surface:#ffffff;--surface-2:#eef2f7;--line:#dde3eb;--fg:#15212e;--muted:#5b6878;
-  --ok:#1b7a4a;--ok-soft:#e3f4ea;--warn:#8a5a00;--warn-soft:#fbf1dc;--crit:#b3261e;--crit-soft:#fce6e4;
+  --ok:#18703f;--ok-soft:#e3f4ea;--warn:#8a5a00;--warn-soft:#fbf1dc;--crit:#b3261e;--crit-soft:#fce6e4;
   --info:#31608f;--info-soft:#e3edf7;--code-bg:#eff3f8;
 }
 @media (prefers-color-scheme:dark){
@@ -57,7 +58,7 @@ table{font-variant-numeric:tabular-nums}
    with a chevron, uppercase, one step larger than the page links under it) and one unique icon per page link.
    Colours come from each app's stylesheet; these rules set only shape and size. */
 .nav-label{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;margin:0;border:0;border-radius:6px;
-  background:none;color:inherit;font:inherit;font-size:var(--text-base);font-weight:var(--weight-semibold);letter-spacing:.06em;
+  background:none;color:inherit;font:inherit;font-size:var(--text-rail-label);font-weight:var(--weight-semibold);letter-spacing:.06em;
   line-height:var(--leading-tight);text-transform:uppercase;text-align:left;cursor:pointer;user-select:none;padding:14px 12px 4px}
 .nav-chevron{flex:0 0 auto;width:6px;height:6px;margin-right:4px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;
   transform:rotate(45deg);transition:transform .15s ease;opacity:.8}

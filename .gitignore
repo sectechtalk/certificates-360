@@ -17,3 +17,4 @@ config/*.json
 !config/*.sample.json
 local/
 demo-inbox/
+.cs360-out/

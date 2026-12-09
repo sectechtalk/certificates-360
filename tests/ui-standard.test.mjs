@@ -30,7 +30,7 @@ test('style.css uses only the type tokens, Inter and weights 400/500/600, and se
   assert.doesNotMatch(css, /IBM Plex|Sora|Segoe UI|fonts\.googleapis/, 'only Inter');
   assert.deepEqual((css.match(/font-weight:\s*(\d+)/g) || []).filter(w => !/(400|500|600)$/.test(w)), [], 'weights 400/500/600 only');
   assert.match(css, /--accent: #a8236f;/);
-  assert.doesNotMatch(css, /var\(--(panel|text|bad)\)/, 'old c-360 colour names are gone');
+  assert.doesNotMatch(css, /var\(--(panel|text|bad)\)/, 'old c360 colour names are gone');
 });
 
 test('index.html loads the shared base before style.css, the theme script in head, and no inline styles (CSP)', () => {
@@ -84,6 +84,6 @@ test('rail: collapsible section headers and a unique shared icon for every page 
   const icons = pages.map(m => m[2]);
   assert.deepEqual(icons.filter((n, i) => icons.indexOf(n) !== i), []);
   for (const n of icons) assert.ok(ICONS_360[n], n);
-  assert.equal([...rail.matchAll(/<button type="button" class="nav-label" aria-expanded="true" data-section="[a-z-]+"><span>[^<]+<\/span><span class="nav-chevron" aria-hidden="true"><\/span><\/button>/g)].length, 5);
+  assert.equal([...rail.matchAll(/<button type="button" class="nav-label" aria-expanded="true" data-section="[a-z-]+"><span>[^<]+<\/span><span class="nav-chevron" aria-hidden="true"><\/span><\/button>/g)].length, 7);
   assert.doesNotMatch(css, /\.nav-(label|item) \{[^}]*font-size/, 'header and link sizes come from 360-base.css');
 });

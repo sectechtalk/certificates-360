@@ -16,6 +16,8 @@
 //   CA permissions:        ManageCA, ManageCertificates, Auditor, Operator, Read, Enroll
 import { createHash } from 'node:crypto';
 import { cleanIssued, cleanHealth, cleanPki, reviewIssued, caHealth, healthFindings } from './adcs-ca.mjs';
+import { pqcCaChecks } from './pqc-adcs.mjs';
+import { cleanLocksmith, locksmithCrossCheck } from './locksmith.mjs';
 
 export const ADCS_SCHEMA = 'c360.adcs/1';
 export const SEVERITIES = ['critical', 'high', 'medium', 'low'];
@@ -67,6 +69,14 @@ const cleanAces = v => arr(v).slice(0, 200).map(a => {
   return rights.length ? { ...p, type: a.type === 'Deny' ? 'Deny' : 'Allow', rights } : null;
 }).filter(Boolean);
 
+// msPKI-RA-Application-Policies of a version 3+ template holds its CNG settings as name`type`value triples, for example
+// "msPKI-Asymmetric-Algorithm`PZPWSTR`ML-DSA:87`msPKI-Hash-Algorithm`PZPWSTR`NoHash`...". Only the two we use are kept.
+export function templateCrypto(raw) {
+  const parts = typeof raw === 'string' ? raw.slice(0, 2000).split('`') : [];
+  const get = n => { const i = parts.indexOf(n); return i >= 0 && parts[i + 2] ? str(parts[i + 2], 40) : null; };
+  return { keyAlgorithm: get('msPKI-Asymmetric-Algorithm'), hashAlgorithm: get('msPKI-Hash-Algorithm') };
+}
+
 export function cleanAdcs(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const templates = arr(raw.templates).slice(0, 500).map(t => {
@@ -74,7 +84,8 @@ export function cleanAdcs(raw) {
     if (!name) return null;
     return { name, displayName: str(t.displayName, 200) || name, oid: /^\d+(\.\d+)+$/.test(String(t.oid || '')) ? String(t.oid) : null, schemaVersion: int(t.schemaVersion), nameFlag: int(t.nameFlag), enrollmentFlag: int(t.enrollmentFlag),
       privateKeyFlag: int(t.privateKeyFlag), raSignature: int(t.raSignature), ekus: oids(t.ekus), appPolicies: oids(t.appPolicies),
-      issuancePolicies: oids(t.issuancePolicies), owner: cleanPrincipal(t.owner), aces: cleanAces(t.aces) };
+      issuancePolicies: oids(t.issuancePolicies), owner: cleanPrincipal(t.owner), aces: cleanAces(t.aces),
+      keySpec: int(t.keySpec), keyUsage: int(t.keyUsage), minKeySize: int(t.minKeySize), ...templateCrypto(t.raAppPolicies) };
   }).filter(Boolean);
   const app = a => (a && typeof a === 'object' && str(a.path, 200) ? {
     path: str(a.path, 200), site: str(a.site, 200), kind: ['webenrollment', 'ces'].includes(a.kind) ? a.kind : 'webenrollment',
@@ -98,7 +109,7 @@ export function cleanAdcs(raw) {
   const tg = raw.target && typeof raw.target === 'object' ? raw.target : null;
   const target = tg && str(tg.id, 64) ? { id: str(tg.id, 64), name: str(tg.name, 100), owner: str(tg.owner, 100), connect: tg.connect === 'local' ? 'local' : 'hyperv', vm: str(tg.vm, 100) } : null;
   return { forest, templates, cas, containers, oidGroupLinks, collectedFrom: str(raw.collectedFrom, 100),
-    issued: cleanIssued(raw.issued), health: cleanHealth(raw.health), pki: cleanPki(raw.pki), target };
+    issued: cleanIssued(raw.issued), health: cleanHealth(raw.health), pki: cleanPki(raw.pki), target, locksmith: cleanLocksmith(raw.locksmith) };
 }
 
 // A WriteProperty scoped to an extended right (not an attribute) writes nothing: Windows stores the stock Enroll and
@@ -312,12 +323,13 @@ export function auditAdcs(data, { collectedAt = null, host = null, now = new Dat
   const issued = reviewIssued(data.issued, { templates: tplRows, forest: data.forest.name, now });
   const localCa = data.cas.find(c => c.local);
   const health = caHealth({ health: data.health, pki: data.pki, cas: data.cas, forest: data.forest.name, security: localCa?.security || [], now });
+  health.checks.push(...pqcCaChecks({ health: data.health, hierarchy: health.hierarchy, templates: data.templates, localCa, forest: data.forest.name }));
   summary.issued = issued?.summary || null;
   summary.healthFail = health.checks.filter(c => c.status === 'fail').length;
   summary.healthWarn = health.checks.filter(c => c.status === 'warn').length;
   summary.healthPass = health.checks.filter(c => c.status === 'pass').length;
   return { summary, findings, templates, controls, cas: data.cas.map(c => ({ name: c.name, dnsHostName: c.dnsHostName, domain: c.domain, local: c.local, published: c.published.length })), forest: data.forest, collectedFrom: data.collectedFrom,
-    target: data.target, issued, health };
+    target: data.target, issued, health, locksmith: locksmithCrossCheck(data.locksmith, findings) };
 }
 // ---- Several forests: one audit per forest (each from its own adcsaudit run), shown as one page ----
 // runs: [{ data (cleanAdcs output), collectedAt, host }]. Every finding, template, control and CA is tagged with its
@@ -336,7 +348,8 @@ export function auditAdcsForests(runs, now = new Date()) {
       controls: a.controls.map(c => ({ ...c, forest, id: many ? `${forest}|${c.id}`.toLowerCase() : c.id })),
       cas: a.cas.map(c => ({ ...c, forest })),
       issued: a.issued ? { ...a.issued, findings: a.issued.findings.map(f => ({ ...f, forest, id: many ? `${forest}|${f.id}`.toLowerCase() : f.id })) } : null,
-      health: { ...a.health, checks: a.health.checks.map(c => ({ ...c, forest, id: many ? `${forest}|${c.id}`.toLowerCase() : c.id })) } };
+      health: { ...a.health, checks: a.health.checks.map(c => ({ ...c, forest, id: many ? `${forest}|${c.id}`.toLowerCase() : c.id })) },
+      locksmith: a.locksmith ? { ...a.locksmith, forest, ca: a.target?.name || a.collectedFrom || null } : null };
   });
   const forests = tagged.map(a => ({ name: a.forestName, domains: a.forest.domains, collectedAt: a.summary.collectedAt, host: a.summary.host, collectedFrom: a.collectedFrom,
     cas: a.cas.map(c => c.name), critical: a.summary.critical, high: a.summary.high, target: a.target }));
@@ -350,7 +363,7 @@ export function auditAdcsForests(runs, now = new Date()) {
   const health = {
     forests: tagged.map(a => ({ forest: a.forestName, ca: a.health.ca, type: a.health.type || null, keyStorage: a.health.keyStorage || null, keyProvider: a.health.keyProvider || null,
       crlSchedule: a.health.crlSchedule || null, maxIssuedDays: a.health.maxIssuedDays ?? null, hierarchy: a.health.hierarchy, roles: a.health.roles, collectedAt: a.summary.collectedAt })),
-    checks: tagged.flatMap(a => a.health.checks)
+    checks: tagged.flatMap(a => a.health.checks).filter((c, i, all) => all.findIndex(x => x.id === c.id) === i)
   };
   const SEVO = s => SEVERITIES.indexOf(s);
   review.findings.sort((a, b) => SEVO(a.severity) - SEVO(b.severity) || a.forest.localeCompare(b.forest) || a.title.localeCompare(b.title));
@@ -364,21 +377,32 @@ export function auditAdcsForests(runs, now = new Date()) {
     expiringSoon: health.forests.flatMap(f => f.hierarchy).filter(n => n.daysLeft !== null && n.daysLeft < 365).length };
   if (!many) {
     const one = tagged[0];
-    return { ...one, forests, review, health, summary: { ...one.summary, review: reviewSummary, health: healthSummary }, targets: forests.map(f => f.target).filter(Boolean) };
+    return { ...one, forests, review, health, summary: { ...one.summary, review: reviewSummary, health: healthSummary }, targets: forests.map(f => f.target).filter(Boolean),
+      locksmith: one.locksmith ? [one.locksmith] : [] };
   }
   const order = s => SEVERITIES.indexOf(s);
-  const findings = tagged.flatMap(a => a.findings)
+  // Two or more CAs in one forest: each run also reads the forest-wide objects (templates, containers), so keep one copy.
+  const once = (list, key) => { const seen = new Set(); return list.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
+  const findings = once(tagged.flatMap(a => a.findings), f => f.id)
     .sort((a, b) => order(a.severity) - order(b.severity) || a.esc.localeCompare(b.esc, 'en', { numeric: true }) || a.forest.localeCompare(b.forest) || a.object.localeCompare(b.object));
   const sum = k => tagged.reduce((n, a) => n + (Number(a.summary[k]) || 0), 0);
+  // Forest-wide counts once per forest (the first run of each forest), not once per CA.
+  const firstPerForest = tagged.filter((a, i) => tagged.findIndex(b => b.forestName === a.forestName) === i);
+  const sumForests = k => firstPerForest.reduce((n, a) => n + (Number(a.summary[k]) || 0), 0);
+  const templates = once(tagged.flatMap(a => a.templates), t => `${t.forest}|${t.name}`.toLowerCase());
+  const controls = once(tagged.flatMap(a => a.controls), c => c.id);
+  const cas = once(tagged.flatMap(a => a.cas), c => `${c.forest}|${c.name}`.toLowerCase());
+  const sev = v => findings.filter(f => f.severity === v).length;
+  const st = v => controls.filter(c => c.status === v).length;
   const times = tagged.map(a => a.summary.collectedAt).filter(Boolean).sort();
   const summary = { collectedAt: times[0] || null, newestAt: times[times.length - 1] || null, host: [...new Set(tagged.map(a => a.summary.host).filter(Boolean))].join(', ') || null,
-    forest: forests.map(f => f.name).join(', '), forests: forests.length, domains: sum('domains'), cas: sum('cas'),
-    critical: sum('critical'), high: sum('high'), medium: sum('medium'), low: sum('low'), findings: findings.length,
-    templates: sum('templates'), published: sum('published'), riskyTemplates: sum('riskyTemplates'),
-    controlsPass: sum('controlsPass'), controlsFail: sum('controlsFail'), controlsWarn: sum('controlsWarn'), controls: sum('controls') };
-  return { summary: { ...summary, review: reviewSummary, health: healthSummary }, findings, templates: tagged.flatMap(a => a.templates), controls: tagged.flatMap(a => a.controls), cas: tagged.flatMap(a => a.cas),
+    forest: [...new Set(forests.map(f => f.name))].join(', '), forests: new Set(forests.map(f => f.name)).size, domains: sumForests('domains'), cas: cas.length,
+    critical: sev('critical'), high: sev('high'), medium: sev('medium'), low: sev('low'), findings: findings.length,
+    templates: sumForests('templates'), published: sumForests('published'), riskyTemplates: sumForests('riskyTemplates'),
+    controlsPass: st('pass'), controlsFail: st('fail'), controlsWarn: st('warn'), controls: controls.length };
+  return { summary: { ...summary, review: reviewSummary, health: healthSummary }, findings, templates, controls, cas,
     forest: { name: summary.forest, domains: tagged.flatMap(a => a.forest.domains) }, forests, review, health, targets: forests.map(f => f.target).filter(Boolean),
-    collectedFrom: tagged.map(a => a.collectedFrom).filter(Boolean).join(', ') || null };
+    collectedFrom: tagged.map(a => a.collectedFrom).filter(Boolean).join(', ') || null, locksmith: tagged.map(a => a.locksmith).filter(Boolean) };
 }
 function cleanTyped(aces, rights) {
   return (aces || []).filter(a => a.type === 'Allow' && a.rights.some(r => rights.includes(r) || (rights.includes('WriteProperty') && /^WriteProperty:/.test(r))))

@@ -1,0 +1,10 @@
+{
+  "allow": [
+    {
+      "tool": "gitleaks",
+      "fingerprint": "8fe81aa8cdfe529724a79f5ac85cdc0ecde89bcc:tests/model.test.mjs:generic-api-key:130",
+      "reason": "Not a credential: a directory GUID in a test certificate issuer (OU=), since replaced with a placeholder; public export carries no history",
+      "until": "2027-06-05"
+    }
+  ]
+}

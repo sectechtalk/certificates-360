@@ -43,9 +43,12 @@ const cleanUrlCheck = u => (u && typeof u === 'object' && str(u.url, 600) ? {
   url: str(u.url, 600), kind: ['crl', 'cert', 'ocsp'].includes(u.kind) ? u.kind : 'cert', from: str(u.from, 60), ok: u.ok === true,
   status: str(u.status, 20), error: str(u.error, 300), thisUpdate: iso(u.thisUpdate), nextUpdate: iso(u.nextUpdate), delta: u.delta === true
 } : null);
+// Windows gives no friendly name for the post-quantum OIDs (ML-DSA, FIPS 204): show the algorithm name instead.
+const ALG_OIDS = { '2.16.840.1.101.3.4.3.17': 'ML-DSA-44', '2.16.840.1.101.3.4.3.18': 'ML-DSA-65', '2.16.840.1.101.3.4.3.19': 'ML-DSA-87' };
+export const algName = v => { const s = str(v, 60); return s ? (ALG_OIDS[s] || s) : s; };
 const cleanCert = c => (c && typeof c === 'object' && HEX(c.thumbprint) ? {
   subject: str(c.subject, 500), issuer: str(c.issuer, 500), thumbprint: HEX(c.thumbprint), serial: HEX(c.serial), notBefore: iso(c.notBefore), notAfter: iso(c.notAfter),
-  keyAlgorithm: str(c.keyAlgorithm, 60), keySize: int(c.keySize), signatureAlgorithm: str(c.signatureAlgorithm, 60), current: c.current === true,
+  keyAlgorithm: algName(c.keyAlgorithm), keySize: int(c.keySize), signatureAlgorithm: algName(c.signatureAlgorithm), current: c.current === true,
   where: list(c.where, 220, 20), cdp: arr(c.cdp).map(u => str(u?.url, 600)).filter(Boolean).slice(0, 10),
   aia: arr(c.aia).map(u => (str(u?.url, 600) ? { url: str(u.url, 600), method: u.method === 'ocsp' ? 'ocsp' : 'caIssuers' } : null)).filter(Boolean).slice(0, 10)
 } : null);
@@ -59,10 +62,13 @@ export function cleanHealth(raw) {
     caCerts: arr(raw.caCerts).slice(0, 20).map(cleanCert).filter(Boolean),
     crlFiles: arr(raw.crlFiles).slice(0, 50).map(f => (f && str(f.name, 200) ? { name: str(f.name, 200), thisUpdate: iso(f.thisUpdate), nextUpdate: iso(f.nextUpdate), delta: f.delta === true } : null)).filter(Boolean),
     urls: arr(raw.urls).slice(0, 40).map(cleanUrlCheck).filter(Boolean),
-    osAudit: str(raw.osAudit, 60)
+    osAudit: str(raw.osAudit, 60), osName: str(raw.osName, 120), osBuild: int(raw.osBuild), osUbr: int(raw.osUbr)
   };
 }
 export const cleanPki = raw => arr(raw).slice(0, 200).map(cleanCert).filter(Boolean);
+
+// An ML-DSA (post-quantum) CA: by its key algorithm, its key storage provider name, or its current CA certificate.
+export const isMlDsaCa = h => Boolean(h && (/ML-?DSA/i.test(`${h.keyAlgorithm || ''} ${h.keyProvider || ''}`) || (h.caCerts || []).some(c => c.current && /ML-?DSA/i.test(c.keyAlgorithm || ''))));
 
 // ---- Shared helpers ----
 const DAY = 86400000;
@@ -235,9 +241,13 @@ export function caHealth({ health = null, pki = [], cas = [], forest = null, sec
 
   // Key storage and algorithms.
   const ks = keyStorage(health.keyProvider);
-  c('key-storage', ca, 'CA private key protection', ks === 'hardware' ? 'pass' : ks === 'software' ? 'warn' : 'info', 'medium',
+  // ML-DSA CAs: Microsoft documents only the Microsoft Software Key Storage Provider, so a software key is the known,
+  // accepted gap there (a note, not a finding) until Microsoft or the HSM vendor supports ML-DSA CA keys.
+  const mlDsaSoftware = ks === 'software' && isMlDsaCa(health);
+  c('key-storage', ca, 'CA private key protection', ks === 'hardware' ? 'pass' : ks === 'software' && !mlDsaSoftware ? 'warn' : 'info', 'medium',
     `Key storage provider: ${health.keyProvider || 'not readable'}${health.keyAlgorithm ? `, ${health.keyAlgorithm}` : ''}${health.hashAlgorithm ? `, signs with ${health.hashAlgorithm}` : ''}. ${ks === 'software' ? 'The key is protected by the operating system only: anyone with admin rights on the CA can export it and forge certificates.' : ks === 'hardware' ? 'The key is in a hardware security module.' : ''}`,
-    ks === 'software' ? 'Keep the key in an HSM (network or cloud HSM key storage provider) for production CAs; for a software key, restrict who is local admin on the CA and back the key up encrypted and offline.' : 'Nothing to do.', REF.hsm);
+    mlDsaSoftware ? 'Accepted for now: Microsoft documents only the Software Key Storage Provider for ML-DSA CAs. Restrict who is local admin on this CA and keep an encrypted offline backup of the key; move to an HSM once one supports ML-DSA CA keys.'
+      : ks === 'software' ? 'Keep the key in an HSM (network or cloud HSM key storage provider) for production CAs; for a software key, restrict who is local admin on the CA and back the key up encrypted and offline.' : 'Nothing to do.', REF.hsm);
   if (/sha1|md5/i.test(health.hashAlgorithm || '')) c('ca-hash', ca, 'Hash used to sign certificates and CRLs', 'fail', 'high', `CNGHashAlgorithm = ${health.hashAlgorithm}.`, 'certutil -setreg ca\\csp\\CNGHashAlgorithm SHA256, then restart certsvc (a change).', REF.hsm);
 
   // CRLs this CA publishes (its CertEnroll folder).

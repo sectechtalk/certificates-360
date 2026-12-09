@@ -1,0 +1,5 @@
+{
+  "comment": "CodeScanner 360 settings (see CodeScanner 360 docs/CONFIG.md). ZAP scans the demo build: fictional data, no HSM, no secrets, demo sign-in (the same settings as compose.demo.yaml).",
+  "image": { "dockerfile": "Dockerfile", "context": "." },
+  "app": { "port": 3360, "path": "/", "env": { "C360_DEMO": "1", "C360_HOST": "HOST01", "C360_COLLECT_MINUTES": "0", "C360_AUTH": "demo" }, "readySeconds": 120 }
+}

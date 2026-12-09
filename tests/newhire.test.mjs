@@ -12,13 +12,15 @@ const N = mod.exports;
 const html = read('public/index.html'), app = read('public/app.js');
 const tabs = new Set([...html.matchAll(/data-tab="([a-z]+)"/g)].map(m => m[1]));
 
-test('New hire is the first page in the menu, above Inventory, and the page app.js opens by default', () => {
+test('New hire section on top (Start here, Project setup, Feature requests); the New hire guide under Orientation is the page app.js opens by default', () => {
   const rail = html.slice(html.indexOf('<div class="side">'), html.indexOf('</nav>'));
-  assert.equal(rail.match(/data-tab="([a-z]+)"/)[1], 'newhire');
+  assert.deepEqual([...rail.matchAll(/data-tab="([a-z]+)"/g)].slice(0, 4).map(m => m[1]), ['start', 'setup', 'feedback', 'newhire']);
+  assert.ok(rail.indexOf('data-section="new-hire"') < rail.indexOf('data-tab="start"') && rail.indexOf('data-section="orientation"') < rail.indexOf('data-tab="newhire"'));
   assert.ok(rail.indexOf('data-tab="newhire"') < rail.indexOf('data-section="inventory"'));
-  assert.match(rail, /<a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"><\/span>New hire<\/a>/);
+  assert.match(rail, /<a class="nav-item" href="#newhire" data-tab="newhire"><span data-nav-icon="graduation-cap"><\/span>New hire guide<\/a>/);
   assert.match(app, /tab: 'newhire'/);
-  assert.match(html, /<h1 id="page-title">New hire<\/h1>/);
+  assert.match(html, /<h1 id="page-title">New hire guide<\/h1>/);
+  assert.ok(html.indexOf('src="start.js"') > 0 && html.indexOf('src="start.js"') < html.indexOf('src="app.js"'), 'Start here and Project setup load before app.js');
   assert.ok(html.indexOf('src="newhire.js"') > 0 && html.indexOf('src="newhire.js"') < html.indexOf('src="app.js"'), 'content loads before app.js');
 });
 
@@ -68,4 +70,24 @@ test('the page text carries no site details (it ships in the public repo)', () =
   const text = read('public/newhire.js').toLowerCase();
   for (const term of deny) assert.ok(!text.includes(term.toLowerCase()), `newhire.js contains "${term}"`);
   assert.doesNotMatch(text, /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'no IP addresses');
+});
+
+test('Feature requests sits under New hire and opens r360 with Certificates 360 chosen (owner, 2026-12-04)', () => {
+  const page = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(html, /<a class="nav-item" href="#feedback" data-tab="feedback"><span data-nav-icon="bug"><\/span>Feature requests<\/a>/);
+  assert.ok(html.indexOf('data-tab="feedback"') < html.indexOf('data-section="inventory"'));
+  assert.match(page, /const FEEDBACK_URL = 'http:\/\/localhost:3660\/#feedback\/Certificates%20360';/);
+  assert.match(page, /target: '_blank', rel: 'noopener' \}, 'Open the ticket form in r360'\)/);
+});
+
+test('Start here and Project setup: rendered by start.js with el() (text only), the update command is there, and nothing private ships', () => {
+  const src = read('public/start.js');
+  assert.match(app, /start: renderStart, setup: renderSetup,/);
+  assert.doesNotMatch(src, /innerHTML|insertAdjacentHTML/);
+  assert.match(src, /'git pull; docker compose up -d --build'/);
+  assert.match(src, /http:\/\/localhost:3360/);
+  const smod = { exports: {} }; vm.runInNewContext(src, { module: smod });
+  for (const [, , tab] of smod.exports.START_STEPS) assert.ok(tabs.has(tab), tab);
+  const deny = JSON.parse(read('tools/public-export.json')).denyTerms;
+  for (const term of deny) assert.ok(!src.toLowerCase().includes(term.toLowerCase()), `start.js contains "${term}"`);
 });
