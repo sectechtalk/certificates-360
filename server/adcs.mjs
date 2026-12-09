@@ -90,7 +90,7 @@ export function cleanAdcs(raw) {
   const app = a => (a && typeof a === 'object' && str(a.path, 200) ? {
     path: str(a.path, 200), site: str(a.site, 200), kind: ['webenrollment', 'ces'].includes(a.kind) ? a.kind : 'webenrollment',
     http: a.http === true, https: a.https === true, sslRequired: a.sslRequired === true,
-    epa: ['None', 'Allow', 'Require'].includes(a.epa) ? a.epa : 'None', providers: list(a.providers, 60, 10)
+    epa: ['None', 'Allow', 'Require', 'Unknown'].includes(a.epa) ? a.epa : 'None', providers: list(a.providers, 60, 10)
   } : null);
   const cas = arr(raw.cas).slice(0, 50).map(c => {
     const name = str(c?.name, 200);
@@ -107,7 +107,7 @@ export function cleanAdcs(raw) {
     .map(o => (o && /^\d+(\.\d+)+$/.test(String(o.oid || '')) && str(o.group) ? { oid: String(o.oid), name: str(o.name), group: str(o.group) } : null)).filter(Boolean);
   const forest = raw.forest && typeof raw.forest === 'object' ? { name: str(raw.forest.name, 255), domains: list(raw.forest.domains, 255, 50) } : { name: null, domains: [] };
   const tg = raw.target && typeof raw.target === 'object' ? raw.target : null;
-  const target = tg && str(tg.id, 64) ? { id: str(tg.id, 64), name: str(tg.name, 100), owner: str(tg.owner, 100), connect: tg.connect === 'local' ? 'local' : 'hyperv', vm: str(tg.vm, 100) } : null;
+  const target = tg && str(tg.id, 64) ? { id: str(tg.id, 64), name: str(tg.name, 100), owner: str(tg.owner, 100), connect: ['local', 'network'].includes(tg.connect) ? tg.connect : 'hyperv', vm: str(tg.vm, 100), server: str(tg.server, 253) } : null;
   return { forest, templates, cas, containers, oidGroupLinks, collectedFrom: str(raw.collectedFrom, 100),
     issued: cleanIssued(raw.issued), health: cleanHealth(raw.health), pki: cleanPki(raw.pki), target, locksmith: cleanLocksmith(raw.locksmith) };
 }
@@ -288,7 +288,7 @@ export function auditAdcs(data, { collectedAt = null, host = null, now = new Dat
       const label = a.kind === 'ces' ? 'Certificate Enrollment Web Service' : 'Web enrollment (certsrv)';
       const httpOpen = a.http && !a.sslRequired;
       const ntlm = a.providers.some(p => /^NTLM$/i.test(p));
-      if (httpOpen || a.epa !== 'Require') add({ ...base, esc: 'ESC8', objectType: 'endpoint', object: `${ca.name} ${a.path}`, severity: httpOpen || a.epa === 'None' ? 'high' : 'medium', principals: 'any relayed account',
+      if (httpOpen || (a.epa !== 'Require' && a.epa !== 'Unknown')) add({ ...base, esc: 'ESC8', objectType: 'endpoint', object: `${ca.name} ${a.path}`, severity: httpOpen || a.epa === 'None' ? 'high' : 'medium', principals: 'any relayed account',
         title: `${label} can be an NTLM relay target`,
         detail: `${a.site || ''}${a.path} on ${ca.dnsHostName || ca.name}: ${httpOpen ? 'answers over plain HTTP; ' : ''}Extended Protection for Authentication is ${a.epa}${ntlm ? '; NTLM is an enabled provider' : ''}. An attacker who coerces a DC to authenticate (PetitPotam, PrinterBug) can relay it here and get a DC certificate.`,
         fix: `KB5005413: in IIS Manager, ${a.path} > SSL Settings: Require SSL; Authentication > Windows Authentication > Advanced Settings: Extended Protection = Required; remove the HTTP binding if nothing else needs it; set Providers to Negotiate:Kerberos (no NTLM). If nobody uses web enrollment, remove the role service.`,
@@ -422,9 +422,10 @@ export function caControls(ca) {
     const http = apps.filter(a => a.http && !a.sslRequired);
     c('kb-https', 'Enrollment over HTTPS only', http.length ? 'fail' : 'pass', http.length ? `Plain HTTP answers on ${http.map(a => a.path).join(', ')}.` : `${apps.map(a => a.path).join(', ')} require SSL.`,
       'IIS Manager > the enrollment application > SSL Settings > Require SSL, and remove the site\'s HTTP binding if nothing else uses it.');
-    const epa = apps.filter(a => a.epa !== 'Require');
-    c('kb-epa', 'Extended Protection for Authentication required', epa.length ? (epa.every(a => a.epa === 'Allow') ? 'warn' : 'fail') : 'pass',
-      epa.length ? epa.map(a => `${a.path}: ${a.epa}`).join('; ') : `Required on ${apps.map(a => a.path).join(', ')}.`,
+    const epa = apps.filter(a => a.epa !== 'Require' && a.epa !== 'Unknown');
+    const epaUnknown = apps.filter(a => a.epa === 'Unknown');
+    c('kb-epa', 'Extended Protection for Authentication required', epa.length ? (epa.every(a => a.epa === 'Allow') ? 'warn' : 'fail') : epaUnknown.length ? 'unknown' : 'pass',
+      epa.length ? epa.map(a => `${a.path}: ${a.epa}`).join('; ') : epaUnknown.length ? `Not readable from outside the CA on ${epaUnknown.map(a => a.path).join(', ')} (the audit checked IIS over HTTP only). Run the audit on the CA with -Local to read it.` : `Required on ${apps.map(a => a.path).join(', ')}.`,
       'IIS Manager > the enrollment application > Authentication > Windows Authentication > Advanced Settings > Extended Protection: Required.');
     const ntlm = apps.filter(a => a.providers.some(p => /^NTLM$/i.test(p)));
     c('kb-iis-ntlm', 'NTLM off on the enrollment endpoints', ntlm.length ? 'fail' : 'pass', ntlm.length ? `NTLM provider enabled on ${ntlm.map(a => a.path).join(', ')}.` : 'Only Negotiate/Kerberos providers.',

@@ -6,9 +6,14 @@
 .DESCRIPTION
   WHICH CAs: the AD CS targets list, data\tests\adcs-targets.json (shared with the c360 container). Add, pause or
   remove a target on the c360 page "AD CS targets", or edit the file. Each target names:
-    connect  hyperv  a CA running as a Hyper-V VM on this computer, reached by PowerShell Direct (the local Hyper-V
+    connect  network a CA reached over the network from this computer (the default for a new target): LDAP to its
+                     domain, remote registry and the CertEnroll share over SMB, its database over the CA's RPC
+                     interface, IIS by plain HTTP requests. No remoting, nothing runs on the CA. The reads run in a
+                     process whose network logons use the target's login (like runas /netonly, without typing).
+             hyperv  a CA running as a Hyper-V VM on this computer, reached by PowerShell Direct (the local Hyper-V
                      channel; no network remoting, no WinRM)
              local   this computer is the CA
+    server   the CA's full DNS name (network); its domain is the rest of the name unless the target names "domain"
     vm       the VM name (hyperv)
     secret   the vault secret (vault C360_SECRET_VAULT) holding the login: a PSCredential (user and password). Only the
              secret named in C360_CA_ADMIN_SECRET may be a bare password, paired with C360_CA_ADMIN_USER.
@@ -43,12 +48,19 @@
   -Scheduled  audit only the targets that are due (once a day after 04:23) or that someone asked to run from the
               c360 page; this is what the scheduled task runs every 15 minutes.
   -Target     audit only these target ids.   -VMName  audit one VM now, outside the list.
+  -Server     audit one CA over the network now, outside the list, with the login in vault secret -Secret
+              (default C360_CA_READ_SECRET, else ca-read).
+  Network mode needs on the CA: the login can read the winreg key (remote registry) and the CertEnroll share, and has
+  the CA's Read permission (Request Certificates implies it; Authenticated Users have it by default). Not readable
+  from outside the CA: Extended Protection on IIS (shown as Unknown) and the Windows audit policy (auditpol). On this
+  computer the CA database view needs the Certificate Services tools (Rsat.CertificateServices.Tools).
   -Local      run the reads on THIS computer (a domain-joined CA server), writing into -Inbox.
   -GetLocksmith  download the pinned Locksmith script into data\tools (checks its SHA-256), then stop.
   -NoLocksmith   skip the Locksmith cross-check on this run.
-  -Install    register the scheduled task "c360 AD CS audit" (every 15 minutes, as you, elevated: PowerShell Direct
-              needs it). Daily audits stay daily; a target added or "Run now" on the page is audited within 15 minutes.
-  Needs: PowerShell 7 as administrator (or a member of Hyper-V Administrators) on the Docker host.
+  -Install    register the scheduled task "c360 AD CS audit" (every 15 minutes, as you; elevated when you run -Install
+              elevated, which only Hyper-V targets need). Daily audits stay daily; a target added or "Run now" on the
+              page is audited within 15 minutes.
+  Needs: PowerShell 7 on the Docker host. Hyper-V targets also need it as administrator (or Hyper-V Administrators).
 .EXAMPLE
   pwsh -File .\tools\Invoke-C360AdcsAudit.ps1
   pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install
@@ -56,6 +68,9 @@
 [CmdletBinding()]
 param(
     [string]$VMName,      # one VM now, outside the targets list (uses C360_CA_ADMIN_SECRET)
+    [string]$Server,      # one CA now over the network (its DNS name), outside the targets list (uses -Secret)
+    [string]$Secret,      # vault secret holding the login for -Server (default C360_CA_READ_SECRET, else ca-read)
+    [string]$NetChild,    # internal: the target id this process audits with the target's network login
     [string[]]$Target,    # target ids from the list (default: every enabled target)
     [string]$Vault,       # default: C360_SECRET_VAULT, else c360
     [string]$User,        # default: C360_CA_ADMIN_USER
@@ -101,17 +116,17 @@ if ($GetLocksmith) {
 $isAdmin = $IsWindows -and ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if ($Install) {
-    if (-not $isAdmin) { throw 'Run -Install in PowerShell 7 opened with "Run as administrator": the task runs elevated so it can open the CA VMs.' }
+    if (-not $isAdmin) { Write-Host 'Not elevated: the task runs without elevation, which is enough for network and local targets (Hyper-V targets need an elevated -Install).' -ForegroundColor Yellow }
     $pwsh = (Get-Process -Id $PID).Path
     $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$(Join-Path $Repo 'tools\Invoke-C360AdcsAudit.ps1')`" -Repo `"$Repo`" -Scheduled"
     $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(8) -RepetitionInterval (New-TimeSpan -Minutes 15)
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel $(if ($isAdmin) { 'Highest' } else { 'Limited' })
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'c360: read-only AD CS audit (templates, issued certificates, CA health) of every target in data\tests\adcs-targets.json; daily per target, or on request from the c360 page' -Force | Out-Null
-    Write-Host "Scheduled task '$TaskName': checks every 15 minutes as $env:USERNAME (elevated); each target is audited once a day after 04:23, or within 15 minutes of 'Run now'." -ForegroundColor Green
+    Write-Host "Scheduled task '$TaskName': checks every 15 minutes as $env:USERNAME$(if ($isAdmin) { ' (elevated)' }); each target is audited once a day after 04:23, or within 15 minutes of 'Run now'." -ForegroundColor Green
     Write-Host "Check: Get-ScheduledTaskInfo -TaskName '$TaskName'"
-    if (-not ($VMName -or $Target -or $Local)) { return }
+    if (-not ($VMName -or $Server -or $Target -or $Local)) { return }
 }
 
 # ---- The audit: runs INSIDE the CA (PowerShell Direct, Windows PowerShell 5.1) or here with -Local. Reads only. ----
@@ -121,19 +136,110 @@ $audit = {
     if (-not $Opt) { $Opt = @{ issuedDays = 30; issuedMax = 5000; checkUrls = $true } }
     $ErrorActionPreference = 'Stop'
     $errors = New-Object System.Collections.ArrayList
-    $out = [ordered]@{ schema = 'c360.adcs/1'; collectedFrom = $env:COMPUTERNAME; forest = $null; templates = @(); cas = @(); containers = @(); oidGroupLinks = @(); pki = @(); health = $null; issued = $null }
+    # Network mode ($Opt.server = the CA's DNS name): this computer reads the CA over the network instead of running
+    # inside it. LDAP goes to $Opt.domain, the CA's registry is read over remote registry (SMB), its CRL files from the
+    # CertEnroll share, its database over the CA's own RPC interface, and IIS is checked with plain HTTP requests.
+    # The caller runs this in a process whose network logons use the target's login (no remoting, nothing written).
+    $remote = [bool]$Opt.server
+    $caHost = $(if ($remote) { ([string]$Opt.server).Split('.')[0].ToUpperInvariant() } else { $env:COMPUTERNAME })
+    $ldapBase = $(if ($remote -and $Opt.domain) { "LDAP://$($Opt.domain)/" } else { 'LDAP://' })
+    function Get-De([string]$dn) { [adsi]"$ldapBase$dn" }
+    $out = [ordered]@{ schema = 'c360.adcs/1'; collectedFrom = $caHost; forest = $null; templates = @(); cas = @(); containers = @(); oidGroupLinks = @(); pki = @(); health = $null; issued = $null }
+    if ($remote) { $out.readFrom = $env:COMPUTERNAME }
     $ADR = [System.DirectoryServices.ActiveDirectoryRights]
-    function Get-SidName($sid) { try { (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { $null } }
+    $sidNames = @{}
+    $netbios = $null
+    function Get-SidName($sid) {
+        if ($sidNames.ContainsKey($sid)) { return $sidNames[$sid] }
+        $n = $null
+        try { $n = (New-Object System.Security.Principal.SecurityIdentifier($sid)).Translate([System.Security.Principal.NTAccount]).Value } catch { }
+        # A computer outside the domain cannot translate domain SIDs: look the account up in AD instead.
+        if (-not $n -and $remote) {
+            try {
+                $o = Get-De "<SID=$sid>"; $sam = [string]$o.Properties['sAMAccountName'][0]
+                if ($sam) { $n = $(if ($netbios) { "$netbios\$sam" } else { $sam }) }
+            } catch { }
+        }
+        $sidNames[$sid] = $n
+        $n
+    }
+    $hklm = $null
+    if ($remote) {
+        try { $hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [string]$Opt.server) }
+        catch { [void]$errors.Add("remote registry on $($Opt.server): $($_.Exception.Message) (the login needs read on the CA's winreg key, and the Remote Registry service must run)") }
+    }
+    # One registry key's values (path below HKLM), here or on the CA. Throws when the key is missing or unreadable.
+    function Get-RegItem([string]$sub) {
+        if (-not $remote) { return Get-ItemProperty -Path "HKLM:\$sub" -ErrorAction Stop }
+        if (-not $hklm) { throw "remote registry not open" }
+        $k = $hklm.OpenSubKey($sub)
+        if (-not $k) { throw "registry key HKLM\$sub not found or not readable on $($Opt.server)" }
+        try { $h = [ordered]@{}; foreach ($v in $k.GetValueNames()) { if ($v) { $h[$v] = $k.GetValue($v) } }; [pscustomobject]$h } finally { $k.Close() }
+    }
+    function Test-RegItem([string]$sub) { try { [void](Get-RegItem $sub); $true } catch { $false } }
+    # Network mode: web enrollment (/certsrv) and the enrollment web services the CA publishes in AD
+    # (msPKI-Enrollment-Servers), checked with one unauthenticated GET each over HTTP and HTTPS. It shows whether plain
+    # HTTP answers, whether SSL is required (403) and which logins IIS offers. Extended Protection cannot be seen from
+    # outside the CA, so it is reported as Unknown (run the audit on the CA with -Local to read it).
+    function Get-HttpAnswer([string]$url) {
+        $r = @{ answered = $false; status = $null; auth = @() }
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url); $req.Timeout = 8000; $req.Method = 'GET'; $req.AllowAutoRedirect = $false
+            try { $resp = $req.GetResponse() } catch [System.Net.WebException] {
+                $resp = $_.Exception.Response
+                if (-not $resp) {
+                    # A TLS failure still proves an HTTPS listener (the CA's web certificate may not be trusted here).
+                    if ([string]$_.Exception.Status -match 'TrustFailure|SecureChannelFailure') { $r.answered = $true; $r.status = 'tls' }
+                    return $r
+                }
+            }
+            $r.status = [int]$resp.StatusCode
+            $r.answered = $r.status -ne 404
+            $r.auth = @($resp.Headers.GetValues('WWW-Authenticate') | Where-Object { $_ } | ForEach-Object { ($_ -split '\s+')[0] })
+            $resp.Close()
+        } catch { }
+        $r
+    }
+    function Get-WebByHttp([string]$dnsName, $cesList) {
+        $web = @{ installed = $false; apps = @(); source = 'http' }
+        if (-not $dnsName) { return $web }
+        $todo = @(@{ path = '/CertSrv'; kind = 'webenrollment'; hostName = $dnsName; urlPath = '/certsrv/' })
+        foreach ($c in @($cesList)) {
+            $u = @(([string]$c) -split "`r?`n" | Where-Object { $_ -match '^https?://' }) | Select-Object -First 1
+            if ($u) { try { $uri = [uri]$u; $todo += @{ path = $uri.AbsolutePath; kind = 'ces'; hostName = $uri.Host; urlPath = $uri.AbsolutePath } } catch { } }
+        }
+        foreach ($t in $todo) {
+            $h = Get-HttpAnswer "http://$($t.hostName)$($t.urlPath)"
+            $s = Get-HttpAnswer "https://$($t.hostName)$($t.urlPath)"
+            if (-not $h.answered -and -not $s.answered) { continue }
+            $web.installed = $true
+            $web.apps += @{ path = $t.path; site = ''; kind = $t.kind; http = $h.answered; https = $s.answered
+                sslRequired = (-not $h.answered -or $h.status -eq 403); epa = 'Unknown'; providers = @(@($h.auth) + @($s.auth) | Select-Object -Unique) }
+        }
+        $web
+    }
     function Get-One($p, $n) { if ($p.Contains($n) -and $p[$n].Count) { $p[$n][0] } else { $null } }
     function Get-Many($p, $n) { if ($p.Contains($n)) { @($p[$n] | ForEach-Object { [string]$_ }) } else { @() } }
     try {
-        $rootDse = [adsi]'LDAP://RootDSE'
+        $rootDse = Get-De 'RootDSE'
         $config = [string]$rootDse.configurationNamingContext
         $schemaNc = [string]$rootDse.schemaNamingContext
     } catch { [void]$errors.Add("Active Directory not reachable from $($env:COMPUTERNAME): $($_.Exception.Message)"); $out.errors = @($errors); return ($out | ConvertTo-Json -Depth 10 -Compress) }
     $pks = "CN=Public Key Services,CN=Services,$config"
-    try { $f = [System.DirectoryServices.ActiveDirectory.Forest]::GetCurrentForest(); $out.forest = @{ name = $f.Name; domains = @($f.Domains | ForEach-Object { $_.Name }) } }
-    catch { [void]$errors.Add("forest: $($_.Exception.Message)") }
+    try {
+        if ($remote) {
+            $ctx = New-Object System.DirectoryServices.ActiveDirectory.DirectoryContext('Domain', [string]$Opt.domain)
+            $f = [System.DirectoryServices.ActiveDirectory.Domain]::GetDomain($ctx).Forest
+        } else { $f = [System.DirectoryServices.ActiveDirectory.Forest]::GetCurrentForest() }
+        $out.forest = @{ name = $f.Name; domains = @($f.Domains | ForEach-Object { $_.Name }) }
+    } catch { [void]$errors.Add("forest: $($_.Exception.Message)") }
+    if ($remote) {
+        try {
+            $dnc = [string]$rootDse.defaultNamingContext
+            $s = New-Object System.DirectoryServices.DirectorySearcher((Get-De "CN=Partitions,$config"), "(&(nCName=$dnc)(nETBIOSName=*))", [string[]]@('nETBIOSName'))
+            $r = $s.FindOne(); if ($r) { $netbios = [string]$r.Properties['netbiosname'][0] }
+        } catch { }
+    }
 
     # Rights GUIDs are named from the forest's own Extended-Rights container and schema (nothing hard-coded).
     $guidNames = @{}
@@ -143,11 +249,11 @@ $audit = {
         if ($guidNames.ContainsKey($k)) { return $guidNames[$k] }
         $n = $null
         try {
-            $s = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=Extended-Rights,$config", "(rightsGuid=$k)", [string[]]@('cn'))
+            $s = New-Object System.DirectoryServices.DirectorySearcher((Get-De "CN=Extended-Rights,$config"), "(rightsGuid=$k)", [string[]]@('cn'))
             $r = $s.FindOne(); if ($r) { $n = [string]$r.Properties['cn'][0] }
             if (-not $n) {
                 $hex = ($g.ToByteArray() | ForEach-Object { '\' + $_.ToString('x2') }) -join ''
-                $s = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://$schemaNc", "(schemaIDGUID=$hex)", [string[]]@('lDAPDisplayName'))
+                $s = New-Object System.DirectoryServices.DirectorySearcher((Get-De $schemaNc), "(schemaIDGUID=$hex)", [string[]]@('lDAPDisplayName'))
                 $r = $s.FindOne(); if ($r) { $n = [string]$r.Properties['ldapdisplayname'][0] }
             }
         } catch { }
@@ -181,7 +287,7 @@ $audit = {
 
     # ---- Certificate templates ----
     try {
-        foreach ($t in ([adsi]"LDAP://CN=Certificate Templates,$pks").Children) {
+        foreach ($t in (Get-De "CN=Certificate Templates,$pks").Children) {
             try {
                 $p = $t.Properties; $acl = Get-ObjectAcl $t
                 $out.templates += @{ name = [string](Get-One $p 'cn'); displayName = [string](Get-One $p 'displayName'); schemaVersion = (Get-One $p 'msPKI-Template-Schema-Version'); oid = [string](Get-One $p 'msPKI-Cert-Template-OID')
@@ -197,12 +303,12 @@ $audit = {
 
     # ---- This computer's CA (registry), matched to its enrollment service below ----
     $localCa = $null
-    $cfgKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
-    if (Test-Path $cfgKey) {
+    $cfgKey = 'SYSTEM\CurrentControlSet\Services\CertSvc\Configuration'
+    if (Test-RegItem $cfgKey) {
         try {
-            $activeCa = (Get-ItemProperty $cfgKey).Active
-            $caKey = Join-Path $cfgKey $activeCa
-            $ci = Get-ItemProperty $caKey
+            $activeCa = (Get-RegItem $cfgKey).Active
+            $caKey = "$cfgKey\$activeCa"
+            $ci = Get-RegItem $caKey
             $security = @()
             if ($ci.Security) {
                 $raw = New-Object System.Security.AccessControl.RawSecurityDescriptor -ArgumentList ([byte[]]$ci.Security), 0
@@ -214,15 +320,16 @@ $audit = {
                     if ($rights.Count) { @{ sid = $sid; name = (Get-SidName $sid); type = $(if ([string]$ace.AceQualifier -eq 'AccessDenied') { 'Deny' } else { 'Allow' }); rights = @($rights) } }
                 })
             }
-            $pmKey = Join-Path $caKey 'PolicyModules'
-            $pm = Get-ItemProperty (Join-Path $pmKey ((Get-ItemProperty $pmKey).Active))
+            $pmKey = "$caKey\PolicyModules"
+            $pm = Get-RegItem "$pmKey\$((Get-RegItem $pmKey).Active)"
             $localCa = @{ name = [string]$activeCa; commonName = [string]$ci.CommonName; editFlags = $pm.EditFlags; interfaceFlags = $ci.InterfaceFlags
                 disableExtensions = @($pm.DisableExtensionList | Where-Object { $_ }); security = $security }
-        } catch { [void]$errors.Add("CA registry on $($env:COMPUTERNAME): $($_.Exception.Message)") }
+        } catch { [void]$errors.Add("CA registry on ${caHost}: $($_.Exception.Message)") }
         # IIS: web enrollment (/CertSrv) and enrollment web service (*_CES_*) applications. appcmd list only.
         $web = @{ installed = $false; apps = @() }
         $appcmd = "$env:windir\system32\inetsrv\appcmd.exe"
-        if (Test-Path $appcmd) {
+        if ($remote) { $web = $null }   # filled from AD and HTTP checks once the enrollment service is known (below)
+        elseif (Test-Path $appcmd) {
             try {
                 $web.installed = $true
                 $appsXml = [xml]((& $appcmd list app /xml) -join '')
@@ -249,37 +356,39 @@ $audit = {
                 }
             } catch { [void]$errors.Add("IIS on $($env:COMPUTERNAME): $($_.Exception.Message)") }
         }
-        $msv = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0' -ErrorAction SilentlyContinue
-        $lsa = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction SilentlyContinue
+        $msv = try { Get-RegItem 'SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0' } catch { $null }
+        $lsa = try { Get-RegItem 'SYSTEM\CurrentControlSet\Control\Lsa' } catch { $null }
         if ($localCa) { $localCa.web = $web; $localCa.ntlm = @{ restrictReceiving = $msv.RestrictReceivingNTLMTraffic; lmCompatibilityLevel = $lsa.LmCompatibilityLevel } }
-    } else { [void]$errors.Add("$($env:COMPUTERNAME) is not a CA (no CertSvc configuration): only Active Directory was read") }
+    } elseif ($remote) { [void]$errors.Add("$caHost CA registry not readable over remote registry: only Active Directory was read. Grant the login read on the CA's winreg key (README, AD CS audit).") }
+    else { [void]$errors.Add("$($env:COMPUTERNAME) is not a CA (no CertSvc configuration): only Active Directory was read") }
 
     # ---- Enrollment services (every CA in the forest) ----
-    $fqdn = try { [System.Net.Dns]::GetHostEntry('').HostName } catch { $env:COMPUTERNAME }
+    $fqdn = $(if ($remote) { [string]$Opt.server } else { try { [System.Net.Dns]::GetHostEntry('').HostName } catch { $env:COMPUTERNAME } })
     $matched = $false
     try {
-        foreach ($e in ([adsi]"LDAP://CN=Enrollment Services,$pks").Children) {
+        foreach ($e in (Get-De "CN=Enrollment Services,$pks").Children) {
             $p = $e.Properties; $acl = Get-ObjectAcl $e
             $name = [string](Get-One $p 'cn'); $dns = [string](Get-One $p 'dNSHostName')
             $ca = @{ name = $name; dnsHostName = $dns; domain = $(if ($dns -match '^[^.]+\.(.+)$') { $Matches[1] } else { $null }); published = @(Get-Many $p 'certificateTemplates')
                 owner = $acl.owner; aces = $acl.aces; local = $false }
             if ($localCa -and ($name -ieq $localCa.name -or $name -ieq $localCa.commonName -or ($dns -and $dns -ieq $fqdn))) {
                 $matched = $true; $ca.local = $true
+                if ($remote) { $localCa.web = Get-WebByHttp $dns $(Get-Many $p 'msPKI-Enrollment-Servers') }
                 foreach ($k in 'editFlags', 'interfaceFlags', 'disableExtensions', 'security', 'web', 'ntlm') { $ca[$k] = $localCa[$k] }
             }
             $out.cas += $ca
         }
     } catch { [void]$errors.Add("enrollment services: $($_.Exception.Message)") }
-    if ($localCa -and -not $matched) { [void]$errors.Add("the CA on $($env:COMPUTERNAME) ($($localCa.name)) has no enrollment service object in Active Directory") }
+    if ($localCa -and -not $matched) { [void]$errors.Add("the CA on $caHost ($($localCa.name)) has no enrollment service object in Active Directory") }
 
     # ---- PKI containers (ESC5) and issuance policies linked to groups (ESC13) ----
     foreach ($c in @(@('Public Key Services', $pks), @('Certificate Templates', "CN=Certificate Templates,$pks"), @('Enrollment Services', "CN=Enrollment Services,$pks"),
             @('Certification Authorities', "CN=Certification Authorities,$pks"), @('NTAuthCertificates', "CN=NTAuthCertificates,$pks"), @('AIA', "CN=AIA,$pks"), @('OID', "CN=OID,$pks"))) {
-        try { $de = [adsi]"LDAP://$($c[1])"; [void]$de.Guid; $acl = Get-ObjectAcl $de; $out.containers += @{ name = $c[0]; owner = $acl.owner; aces = $acl.aces } }
+        try { $de = Get-De $c[1]; [void]$de.Guid; $acl = Get-ObjectAcl $de; $out.containers += @{ name = $c[0]; owner = $acl.owner; aces = $acl.aces } }
         catch { [void]$errors.Add("container $($c[0]): $($_.Exception.Message)") }
     }
     try {
-        $s = New-Object System.DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=OID,$pks", '(msDS-OIDToGroupLink=*)', [string[]]@('msPKI-Cert-Template-OID', 'displayName', 'msDS-OIDToGroupLink'))
+        $s = New-Object System.DirectoryServices.DirectorySearcher((Get-De "CN=OID,$pks"), '(msDS-OIDToGroupLink=*)', [string[]]@('msPKI-Cert-Template-OID', 'displayName', 'msDS-OIDToGroupLink'))
         foreach ($r in $s.FindAll()) {
             $g = [string]$r.Properties['msds-oidtogrouplink'][0]
             $out.oidGroupLinks += @{ oid = [string]$r.Properties['mspki-cert-template-oid'][0]; name = [string]$r.Properties['displayname'][0]; group = $(if ($g -match '^CN=([^,]+)') { $Matches[1] } else { $g }) }
@@ -312,21 +421,22 @@ $audit = {
             cdp = @(Get-UrlList $x '2.5.29.31'); aia = @(Get-UrlList $x '1.3.6.1.5.5.7.1.1') }
     }
     $pkiSeen = @{}
+    $pkiX = @{}   # thumbprint -> certificate, so network mode can find the CA's own certificates
     function Add-PkiCert([byte[]]$bytes, [string]$where) {
         try {
             $x = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 (, $bytes)
             if ($pkiSeen.ContainsKey($x.Thumbprint)) { $pkiSeen[$x.Thumbprint].where += $where; return }
             $f = Get-CertFacts $x; $f.where = @($where)
-            $pkiSeen[$x.Thumbprint] = $f
+            $pkiSeen[$x.Thumbprint] = $f; $pkiX[$x.Thumbprint] = $x
         } catch { [void]$errors.Add("certificate in ${where}: $($_.Exception.Message)") }
     }
     foreach ($c in @(@('Certification Authorities', 'root'), @('AIA', 'aia'))) {
-        try { foreach ($o in ([adsi]"LDAP://CN=$($c[0]),$pks").Children) { foreach ($b in @($o.Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) $c[1] } } } }
+        try { foreach ($o in (Get-De "CN=$($c[0]),$pks").Children) { foreach ($b in @($o.Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) $c[1] } } } }
         catch { [void]$errors.Add("CA certificates in $($c[0]): $($_.Exception.Message)") }
     }
-    try { foreach ($b in @(([adsi]"LDAP://CN=NTAuthCertificates,$pks").Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) 'ntauth' } } }
+    try { foreach ($b in @((Get-De "CN=NTAuthCertificates,$pks").Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) 'ntauth' } } }
     catch { [void]$errors.Add("NTAuthCertificates: $($_.Exception.Message)") }
-    try { foreach ($o in ([adsi]"LDAP://CN=Enrollment Services,$pks").Children) { foreach ($b in @($o.Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) "enrollment:$([string](Get-One $o.Properties 'cn'))" } } } }
+    try { foreach ($o in (Get-De "CN=Enrollment Services,$pks").Children) { foreach ($b in @($o.Properties['cACertificate'])) { if ($b) { Add-PkiCert ([byte[]]$b) "enrollment:$([string](Get-One $o.Properties 'cn'))" } } } }
     catch { [void]$errors.Add("enrollment service certificates: $($_.Exception.Message)") }
 
     # ---- CRL reading: thisUpdate / nextUpdate straight from the DER (no locale-dependent certutil text) ----
@@ -376,7 +486,7 @@ $audit = {
                 $ms = New-Object System.IO.MemoryStream; $resp.GetResponseStream().CopyTo($ms); $resp.Close(); $bytes = $ms.ToArray()
             } elseif ($url -match '^ldap://[^/]*/([^?]+)\?([^?]+)') {
                 $dn = [uri]::UnescapeDataString($Matches[1]); $attr = $Matches[2]
-                $v = ([adsi]"LDAP://$dn").Properties[$attr]
+                $v = (Get-De $dn).Properties[$attr]
                 if (-not $v -or -not $v.Count) { throw "attribute $attr is empty" }
                 $bytes = [byte[]]$v[0]; $r.status = 'read'
             } else { $r.error = 'scheme not checked'; return $r }
@@ -395,31 +505,38 @@ $audit = {
             keyProvider = $null; keyProviderType = $null; keyAlgorithm = $null; hashAlgorithm = $null; caCerts = @(); crlFiles = @(); urls = @(); osAudit = $null
             osName = $null; osBuild = $null; osUbr = $null }
         try {   # Windows build, for the post-quantum (ML-DSA) minimum: Windows Server 2025 with KB5087539 = 26100.32860 or later
-            $nt = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+            $nt = Get-RegItem 'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
             $h.osName = [string]$nt.ProductName; $h.osBuild = [int]$nt.CurrentBuild; $h.osUbr = $(if ($null -ne $nt.UBR) { [int]$nt.UBR } else { $null })
         } catch { [void]$errors.Add("Windows version: $($_.Exception.Message)") }
         try {
-            $csp = Get-ItemProperty (Join-Path $caKey 'CSP') -ErrorAction Stop
+            $csp = Get-RegItem "$caKey\CSP"
             $h.keyProvider = [string]$csp.Provider; $h.keyProviderType = $csp.ProviderType; $h.keyAlgorithm = [string]$csp.CNGPublicKeyAlgorithm
             $h.hashAlgorithm = $(if ($csp.CNGHashAlgorithm) { [string]$csp.CNGHashAlgorithm } else { [string]$csp.HashAlgorithm })
         } catch { [void]$errors.Add("CA key storage settings: $($_.Exception.Message)") }
         $hashes = @($ci.CACertHash | Where-Object { $_ })
         for ($i = 0; $i -lt $hashes.Count; $i++) {
             $t = ($hashes[$i] -replace '[^0-9A-Fa-f]', '').ToUpper()
-            $x = Get-Item "Cert:\LocalMachine\My\$t" -ErrorAction SilentlyContinue
+            $x = $(if ($remote) { $pkiX[$t] } else { Get-Item "Cert:\LocalMachine\My\$t" -ErrorAction SilentlyContinue })
             if ($x) { $f = Get-CertFacts $x; $f.current = ($i -eq $hashes.Count - 1); $h.caCerts += $f; if ($f.current) { $caCertX = $x } }
+            elseif ($remote) { if ($i -eq $hashes.Count - 1) { [void]$errors.Add("CA certificate $t is not published in Active Directory (enrollment service or AIA), so it was not read") } }
             else { [void]$errors.Add("CA certificate $t is not in the local machine store") }
         }
         try {
-            foreach ($file in Get-ChildItem "$env:windir\System32\CertSrv\CertEnroll" -Filter '*.crl' -File -ErrorAction Stop) {
+            $enroll = "$env:windir\System32\CertSrv\CertEnroll"
+            if ($remote) {   # the CertEnroll share AD CS creates, else the admin share
+                $enroll = @("\\$($Opt.server)\CertEnroll", "\\$($Opt.server)\C$\Windows\System32\CertSrv\CertEnroll") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+                if (-not $enroll) { throw "neither \\$($Opt.server)\CertEnroll nor the admin share is readable" }
+            }
+            foreach ($file in Get-ChildItem -LiteralPath $enroll -Filter '*.crl' -File -ErrorAction Stop) {
                 try { $c = Get-CrlFacts ([IO.File]::ReadAllBytes($file.FullName)); $h.crlFiles += @{ name = $file.Name; thisUpdate = $c.thisUpdate; nextUpdate = $c.nextUpdate; delta = ($c.delta -or $file.BaseName.EndsWith('+')) } }
                 catch { [void]$errors.Add("CRL file $($file.Name): $($_.Exception.Message)") }
             }
         } catch { [void]$errors.Add("CertEnroll folder: $($_.Exception.Message)") }
-        try {
+        if ($remote) { $h.osAuditNote = 'auditpol runs only on the CA itself; not read over the network' }
+        else { try {
             $ap = @((& "$env:windir\system32\auditpol.exe" /get /subcategory:'{0CCE9221-69AE-11D9-BED3-505054503030}' /r) | Where-Object { $_ } | ConvertFrom-Csv)
             if ($ap.Count) { $h.osAudit = [string]$ap[0].'Inclusion Setting' }
-        } catch { [void]$errors.Add("audit policy (auditpol): $($_.Exception.Message)") }
+        } catch { [void]$errors.Add("audit policy (auditpol): $($_.Exception.Message)") } }
         $out.health = $h
     }
 
@@ -465,7 +582,10 @@ $audit = {
             }
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($rows)
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
-        } catch { [void]$errors.Add("CA database (issued certificates): $($_.Exception.Message)") }
+        } catch {
+            $hint = $(if ($remote) { ' (on this computer the CA view needs the Certificate Services tools, RSAT: see the README, AD CS audit over the network)' } else { '' })
+            [void]$errors.Add("CA database (issued certificates): $($_.Exception.Message)$hint")
+        }
         $out.issued = $iss
     }
 
@@ -523,6 +643,7 @@ function Get-LocksmithText {
 
 # ---- The targets list (data\tests\adcs-targets.json), its run state and the run requests from the c360 page ----
 Import-Module (Join-Path $Repo 'collectors\C360.Collector.psm1') -Force
+. (Join-Path $PSScriptRoot 'C360.NetOnly.ps1')
 function Read-JsonFile($path) { if (Test-Path -LiteralPath $path) { try { return (Get-Content -Raw -LiteralPath $path) | ConvertFrom-Json -AsHashtable } catch { Write-Host "Problem: $path is not valid JSON: $($_.Exception.Message)" -ForegroundColor Yellow } }; $null }
 function Write-JsonFile($path, $value) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
@@ -533,7 +654,7 @@ function Get-TargetId([string]$s) { ($s.ToLowerInvariant() -replace '[^a-z0-9_.-
 $now = [datetimeoffset]::UtcNow
 
 # First run: build the list from .env (the CA VMs set up before the list existed).
-if (-not $Local -and -not $VMName -and -not (Test-Path -LiteralPath $TargetsFile)) {
+if (-not $Local -and -not $VMName -and -not $Server -and -not $NetChild -and -not (Test-Path -LiteralPath $TargetsFile)) {
     $seed = @()
     $stamp = $now.ToString('o')
     if ($dotenv.C360_CA_VM) { $seed += [ordered]@{ id = (Get-TargetId $dotenv.C360_CA_VM); name = $dotenv.C360_CA_VM; connect = 'hyperv'; vm = $dotenv.C360_CA_VM; secret = $AdminSecret; user = $User; owner = 'PKI team'; enabled = $true; addedAt = $stamp; addedBy = 'first run, from .env' } }
@@ -551,15 +672,55 @@ if (-not $Local -and -not $VMName -and -not (Test-Path -LiteralPath $TargetsFile
     }
 }
 
+# The login for a target, from the vault on this computer (never typed, shown or written).
+function Get-TargetCredential($T) {
+    if (-not $T.secret) { throw "target '$($T.id)' names no vault secret." }
+    $secret = if (Get-Command Get-Secret -ErrorAction SilentlyContinue) { Get-Secret -Vault $Vault -Name $T.secret -ErrorAction SilentlyContinue }
+    if (-not $secret) { throw "No login in vault '$Vault' secret '$($T.secret)'. Store it once on $env:COMPUTERNAME: Set-Secret -Vault $Vault -Name '$($T.secret)' -Secret (Get-Credential)" }
+    if ($secret -is [pscredential]) { return $secret }
+    if ($T.secret -eq $AdminSecret -and ($T.user -or $User)) { return [pscredential]::new($(if ($T.user) { $T.user } else { $User }), $secret) }
+    throw "Vault secret '$($T.secret)' is not a login (PSCredential). Only '$AdminSecret' (C360_CA_ADMIN_SECRET) may be a bare password. Store a login: Set-Secret -Vault $Vault -Name '$($T.secret)' -Secret (Get-Credential)"
+}
+function Get-TargetDomain($T) { if ($T.domain) { [string]$T.domain } elseif ([string]$T.server -match '^[^.]+\.(.+)$') { $Matches[1] } else { $null } }
+
 function Invoke-AdcsTarget {
-    param($T)   # @{ id; connect; vm; secret; user; owner; name }
+    param($T)   # @{ id; connect; vm; server; domain; secret; user; owner; name }
     $problems = @()
     $json = $null
     $opt = @{ issuedDays = $IssuedDays; issuedMax = $IssuedMax; checkUrls = $true }
+    # Network target, first pass: start this script again as a process whose network logons use the target's login
+    # (like runas /netonly). That process does the reads, writes the result and the run state, and exits 0 or 1.
+    if ($T.connect -eq 'network' -and -not $NetChild) {
+        try {
+            if (-not $T.server) { throw "target '$($T.id)' names no CA server." }
+            if (-not (Get-TargetDomain $T)) { throw "target '$($T.id)': give the CA server's full DNS name (for example ca01.contoso.example)." }
+            $cred = Get-TargetCredential $T
+            Write-Host "AD CS audit of $($T.server) over the network as $($cred.UserName), read-only."
+            $child = [ordered]@{ id = $T.id; name = $T.name; owner = $T.owner; connect = 'network'; server = $T.server; domain = (Get-TargetDomain $T) }
+            $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($child | ConvertTo-Json -Compress)))
+            $argv = @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-Repo', $Repo, '-Inbox', $Inbox, '-NetChild', $b64, '-IssuedDays', "$IssuedDays", '-IssuedMax', "$IssuedMax")
+            if ($NoLocksmith) { $argv += '-NoLocksmith' }
+            try { $code = Invoke-C360NetOnly -Credential $cred -FilePath (Get-Process -Id $PID).Path -ArgumentList $argv -WorkingDirectory $Repo }
+            finally { $cred = $null }
+            if ($code -eq -1) { throw "the audit of $($T.server) ran past 40 minutes and was stopped." }
+            Write-Host "Audit of $($T.server) finished (exit $code); see the result file in $Inbox."
+            return @{ ok = ($code -eq 0); delegated = $true; message = "exit $code" }
+        } catch { return @{ ok = $false; forest = $null; message = "AD CS audit ($($T.id)): $($_.Exception.Message)" } }
+    }
     $ls = Get-LocksmithText
     $lsJson = $null
     try {
-        if ($T.connect -eq 'local') {
+        if ($T.connect -eq 'network') {
+            # Second pass (this process): every network logon already uses the target's login.
+            $opt.server = $T.server; $opt.domain = $T.domain
+            Write-Host "Reading $($T.server) (Active Directory $($T.domain)) from $env:COMPUTERNAME, read-only."
+            $json = & $audit $opt
+            if ($json -and $ls.text) {
+                Write-Host 'Locksmith cross-check from this computer (Mode 2, read-only).'
+                $PSDefaultParameterValues['*-AD*:Server'] = $T.domain
+                $lsJson = & $locksmithRun $ls.text
+            }
+        } elseif ($T.connect -eq 'local') {
             Write-Host "AD CS audit on this computer ($env:COMPUTERNAME), read-only."
             $json = & $audit $opt
             if ($json -and $ls.text) { Write-Host 'Locksmith cross-check (Mode 2, read-only).'; $lsJson = & $locksmithRun $ls.text }
@@ -568,12 +729,8 @@ function Invoke-AdcsTarget {
             $vm = try { Get-VM -Name $T.vm -ErrorAction Stop } catch { $null }
             if (-not $vm) { throw "CA VM '$($T.vm)' not visible: run in PowerShell 7 as administrator (or as a member of Hyper-V Administrators)." }
             if ($vm.State -ne 'Running') { throw "CA VM '$($T.vm)' is $($vm.State). Start it, then run the audit again (the audit never starts or changes a VM)." }
-            if (-not $T.secret) { throw "target '$($T.id)' names no vault secret." }
-            $secret = if (Get-Command Get-Secret -ErrorAction SilentlyContinue) { Get-Secret -Vault $Vault -Name $T.secret -ErrorAction SilentlyContinue }
-            if (-not $secret) { throw "No login in vault '$Vault' secret '$($T.secret)'. Store it once on $env:COMPUTERNAME: Set-Secret -Vault $Vault -Name '$($T.secret)' -Secret (Get-Credential)" }
-            if ($secret -is [pscredential]) { $cred = $secret }
-            elseif ($T.secret -eq $AdminSecret -and ($T.user -or $User)) { $cred = [pscredential]::new($(if ($T.user) { $T.user } else { $User }), $secret) }
-            else { throw "Vault secret '$($T.secret)' is not a login (PSCredential). Only '$AdminSecret' (C360_CA_ADMIN_SECRET) may be a bare password. Store a login: Set-Secret -Vault $Vault -Name '$($T.secret)' -Secret (Get-Credential)" }
+            $cred = Get-TargetCredential $T
+            $secret = $null
             Write-Host "AD CS audit inside CA VM $($T.vm) (PowerShell Direct) as $($cred.UserName), read-only."
             try {
                 $json = Invoke-Command -VMName $T.vm -Credential $cred -ScriptBlock $audit -ArgumentList $opt
@@ -594,7 +751,7 @@ function Invoke-AdcsTarget {
         $adcs.Remove('errors')
         $adcs.locksmith = $(if ($lsJson) { ($lsJson | Out-String) | ConvertFrom-Json -AsHashtable } else { [ordered]@{ ran = $false; reason = $ls.reason; issues = @() } })
         $adcs.locksmith.commit = $LocksmithCommit.Substring(0, 7)
-        $adcs.target = [ordered]@{ id = $T.id; name = $T.name; owner = $T.owner; connect = $T.connect; vm = $T.vm }
+        $adcs.target = [ordered]@{ id = $T.id; name = $T.name; owner = $T.owner; connect = $T.connect; vm = $T.vm; server = $T.server }
         $envelope.adcs = $adcs
     }
     $file = Write-C360Envelope -Envelope $envelope -Inbox $Inbox -Suffix $T.id
@@ -610,7 +767,15 @@ function Invoke-AdcsTarget {
 }
 
 # ---- Pick what to audit ----
-if ($Local) { $run = @(@{ id = ''; name = $env:COMPUTERNAME; connect = 'local'; owner = 'PKI team' }) }
+if ($NetChild) {
+    $c = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($NetChild)) | ConvertFrom-Json -AsHashtable
+    $run = @(@{ id = [string]$c.id; name = [string]$c.name; owner = [string]$c.owner; connect = 'network'; server = [string]$c.server; domain = [string]$c.domain })
+}
+elseif ($Local) { $run = @(@{ id = ''; name = $env:COMPUTERNAME; connect = 'local'; owner = 'PKI team' }) }
+elseif ($Server) {
+    $sec = $(if ($Secret) { $Secret } elseif ($dotenv.C360_CA_READ_SECRET) { $dotenv.C360_CA_READ_SECRET } else { 'ca-read' })
+    $run = @(@{ id = (Get-TargetId $Server); name = $Server; connect = 'network'; server = $Server; secret = $sec; owner = 'PKI team' })
+}
 elseif ($VMName) { $run = @(@{ id = (Get-TargetId $VMName); name = $VMName; connect = 'hyperv'; vm = $VMName; secret = $AdminSecret; user = $User; owner = 'PKI team' }) }
 else {
     $list = Read-JsonFile $TargetsFile
@@ -634,7 +799,7 @@ $ok = @()
 foreach ($t in $run) {
     $r = Invoke-AdcsTarget -T $t
     $ok += $r.ok
-    if ($t.id -and -not $Local) {
+    if ($t.id -and -not $Local -and -not $r.delegated) {
         $state = Read-JsonFile $StateFile; if (-not $state) { $state = @{} }
         $state[$t.id] = [ordered]@{ lastRunAt = [datetimeoffset]::UtcNow.ToString('o'); ok = $r.ok; forest = $r.forest; message = $r.message; ranOn = $env:COMPUTERNAME }
         Write-JsonFile $StateFile $state

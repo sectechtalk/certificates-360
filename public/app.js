@@ -1268,12 +1268,14 @@ function renderAdcsTargets() {
   if (!data) return el('div', { class: 'empty' }, 'The AD CS targets did not load. Press Refresh.');
   const targets = data.targets.filter(t => matches([t.id, t.name, t.vm, t.secret, t.owner, t.last?.forest].join(' ')));
   const vault = data.vault || 'c360';
-  const f = { name: el('input', { type: 'text', 'aria-label': 'Name', placeholder: 'e.g. Fabrikam Issuing CA', size: '22' }), vm: el('input', { type: 'text', 'aria-label': 'VM name', placeholder: 'Hyper-V VM name', size: '16' }),
+  const f = { name: el('input', { type: 'text', 'aria-label': 'Name', placeholder: 'e.g. Fabrikam Issuing CA', size: '22' }), server: el('input', { type: 'text', 'aria-label': 'CA server', placeholder: 'ca01.contoso.example', size: '22' }),
+    vm: el('input', { type: 'text', 'aria-label': 'VM name (only for a CA VM on this host)', placeholder: 'or Hyper-V VM name', size: '16' }),
     secret: el('input', { type: 'text', 'aria-label': 'Vault secret', placeholder: 'vault secret name', size: '18' }), user: el('input', { type: 'text', 'aria-label': 'User (optional)', placeholder: 'only if the secret is a password', size: '20' }),
     owner: el('input', { type: 'text', 'aria-label': 'Owner', value: 'PKI team', size: '14' }) };
   const out = el('div', {});
   const add = el('button', { type: 'button', onclick: () => withBusy(add, 'Adding target…', async () => {
-    const t = await postJson('/api/adcs/targets', { name: f.name.value, vm: f.vm.value, secret: f.secret.value, user: f.user.value, owner: f.owner.value });
+    const server = f.server.value.trim(), vm = f.vm.value.trim();
+    const t = await postJson('/api/adcs/targets', { name: f.name.value, connect: server || !vm ? 'network' : 'hyperv', server, vm, secret: f.secret.value, user: f.user.value, owner: f.owner.value });
     await loadAdcsExtras(); render();
     $('view').append(el('div', { class: 'pad' }, el('p', {}, `Added ${t.name} (${t.id}). Its first audit runs within 15 minutes. If the login is not in the vault yet, store it once on ${state.hostName}, in PowerShell 7:`), cmdBox(state.hostName, `Set-Secret -Vault ${vault} -Name '${t.secret}' -Secret (Get-Credential)`)));
   }) }, 'Add target');
@@ -1281,11 +1283,11 @@ function renderAdcsTargets() {
   return el('div', {},
     el('div', { class: 'pad' },
       el('p', {}, `Each target is a CA the AD CS audit reads: its templates and rights, the certificates it issued, and its hierarchy and health. ${state.hostName.charAt(0).toUpperCase() + state.hostName.slice(1)} audits every enabled target once a day after 04:23, and within 15 minutes of Add or Run now (scheduled task "c360 AD CS audit").`),
-      el('p', { class: 'small' }, `A target is a CA that runs as a Hyper-V VM on ${state.hostName} (reached by PowerShell Direct, never over the network) with its login in the vault "${vault}" on ${state.hostName}. The login must be a full login (PSCredential); c360 never sees or stores the password.`),
+      el('p', { class: 'small' }, `A target is a CA server that ${state.hostName} reads over the network (LDAP, remote registry, the CertEnroll share, the CA's own interface and plain HTTP; no remoting, nothing runs on the CA), with a read-only login in the vault "${vault}" on ${state.hostName}. A CA that runs as a Hyper-V VM on ${state.hostName} can instead be read by PowerShell Direct (give its VM name). The login must be a full login (PSCredential); c360 never sees or stores the password.`),
       el('div', {}, runAll)),
     grid('adcs-targets', targets, [
       { key: 'name', label: 'Target', values: t => t.name, cell: t => el('span', {}, el('strong', {}, t.name), el('span', { class: 'small' }, ` (${t.id})`)) },
-      { key: 'vm', label: 'VM', values: t => (t.connect === 'local' ? `${state.hostName} itself` : t.vm) },
+      { key: 'vm', label: 'CA', values: t => (t.connect === 'local' ? `${state.hostName} itself` : t.connect === 'network' ? t.server : `VM ${t.vm}`) },
       { key: 'secret', label: 'Vault secret', values: t => t.secret || '' },
       { key: 'owner', label: 'Owner', values: t => t.owner },
       { key: 'forest', label: 'Forest', values: t => t.last?.forest || '' },
@@ -1296,12 +1298,12 @@ function renderAdcsTargets() {
           el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, 'run', e.currentTarget); } }, 'Run now'), ' ',
           el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, t.enabled ? 'pause' : 'resume', e.currentTarget); } }, t.enabled ? 'Pause' : 'Resume'), ' ',
           el('button', { type: 'button', onclick: e => { e.stopPropagation(); targetAction(t, 'remove', e.currentTarget); } }, 'Remove')) }
-    ], t => detail(t.name, [['Id', t.id], ['Connect', t.connect === 'local' ? `runs on ${state.hostName}` : `Hyper-V VM ${t.vm} on ${state.hostName} (PowerShell Direct)`], ['Vault secret', t.secret ? `${t.secret} in vault ${vault}` : null],
+    ], t => detail(t.name, [['Id', t.id], ['Connect', t.connect === 'local' ? `runs on ${state.hostName}` : t.connect === 'network' ? `${t.server} over the network from ${state.hostName} (Active Directory ${t.domain || t.server.replace(/^[^.]+\./, '')})` : `Hyper-V VM ${t.vm} on ${state.hostName} (PowerShell Direct)`], ['Vault secret', t.secret ? `${t.secret} in vault ${vault}` : null],
       ['User', t.user], ['Owner of its findings', t.owner], ['Added', `${new Date(t.addedAt).toLocaleString()} by ${t.addedBy}`], ['Last run', t.last?.at ? `${new Date(t.last.at).toLocaleString()} on ${t.last.ranOn || state.hostName}` : 'never'],
       ['Result', t.last?.message], ['Forest', t.last?.forest]], [cmdBox(state.hostName, `Set-Secret -Vault ${vault} -Name '${t.secret || '<secret>'}' -Secret (Get-Credential)`)]),
     data.listExists ? 'No targets. Add one below.' : `No targets yet. The first scheduled run on ${state.hostName} makes the list from .env (C360_CA_VM and C360_ADCS_TARGETS), or add one below.`),
     el('div', { class: 'pad renew' }, el('h3', {}, 'Add an AD CS target'),
-      el('div', { class: 'row' }, f.name, f.vm, f.secret, f.user, f.owner, add),
+      el('div', { class: 'row' }, f.name, f.server, f.vm, f.secret, f.user, f.owner, add),
       el('p', { class: 'small' }, `Then store its login once on ${state.hostName} (you type the password into Windows, never into c360 or a chat): Set-Secret -Vault ${vault} -Name <secret> -Secret (Get-Credential)`), out));
 }
 

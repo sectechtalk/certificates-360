@@ -88,6 +88,12 @@ test('KB5005413 checklist: all pass on a hardened CA, the right rows fail on an 
     web: { installed: true, apps: [{ path: '/CertSrv', kind: 'webenrollment', http: true, https: true, sslRequired: false, epa: 'Allow', providers: ['NTLM'] }] } })]);
   const st = Object.fromEntries(bad.controls.map(c => [c.control, c.status]));
   assert.deepEqual(st, { 'kb-https': 'fail', 'kb-epa': 'warn', 'kb-iis-ntlm': 'fail', 'kb-ca-ntlm': 'fail', ntlmv1: 'fail', 'rpc-encrypt': 'fail', 'san-flag': 'pass', 'sid-ext': 'pass' });
+  // Read over the network: IIS checked by HTTP only, so Extended Protection is Unknown: no ESC8 unless plain HTTP answers.
+  const net = run([], [goodCa({ web: { installed: true, source: 'http', apps: [{ path: '/CertSrv', kind: 'webenrollment', http: false, https: true, sslRequired: true, epa: 'Unknown', providers: ['Negotiate'] }] } })]);
+  assert.equal(net.controls.find(c => c.control === 'kb-epa').status, 'unknown');
+  assert.ok(!net.findings.some(f => f.esc === 'ESC8'));
+  const netHttp = run([], [goodCa({ web: { installed: true, apps: [{ path: '/CertSrv', kind: 'webenrollment', http: true, https: true, sslRequired: false, epa: 'Unknown', providers: ['Negotiate', 'NTLM'] }] } })]);
+  assert.ok(netHttp.findings.some(f => f.esc === 'ESC8' && f.severity === 'high'));
   // A CA seen only in Active Directory (another domain) gets no registry checks: they are not guessed.
   const remote = run([], [goodCa({ local: false })]);
   assert.equal(remote.controls.length, 0);

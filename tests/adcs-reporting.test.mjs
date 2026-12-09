@@ -227,6 +227,11 @@ test('targets: validated, no passwords, ids from the VM name, run requests, host
   assert.throws(() => cleanTarget({ vm: 'CA02', secret: 'has space' }), /vault secret/);
   assert.throws(() => cleanTarget({ vm: 'CA02', secret: 's', user: 'no-domain' }), /DOMAIN\\name/);
   assert.equal(cleanTarget({ connect: 'local', name: 'CA03' }).id, 'local-ca03');
+  const n = cleanTarget({ server: 'CA04.Fabrikam.Example', secret: 'ca-read', name: 'Fabrikam CA 04' });
+  assert.deepEqual([n.connect, n.id, n.server, n.vm, n.secret], ['network', 'ca04.fabrikam.example', 'ca04.fabrikam.example', '', 'ca-read']);
+  assert.throws(() => cleanTarget({ server: 'ca04', secret: 's' }), /full DNS name/);
+  assert.throws(() => cleanTarget({ server: 'ca04.fabrikam.example' }), /vault secret/);
+  assert.throws(() => cleanTarget({ server: 'ca04.fabrikam.example', secret: 's', domain: 'bad domain' }), /domain/);
   let l = t.list();
   assert.equal(l.targets[0].runPending, true, 'a new target is queued for its first run');
   // the host task ran it

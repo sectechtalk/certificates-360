@@ -435,28 +435,94 @@ pwsh -File .\tools\Invoke-C360Defender.ps1 -Publish
 pwsh -File .\tools\Invoke-C360Defender.ps1 -Install -Computer <name>
 ```
 Submitting the CSR to your CA stays manual: the Renewals page shows the command to run on the Docker host, either
-`tools/Submit-C360Renewal.ps1` for AD CS (certreq under `runas /netonly`, you type the CA admin password; or, when the
-CA runs in a Hyper-V VM on the Docker host, inside that VM with the admin login from the vault: `C360_CA_*` in `.env`)
-or `New-C360LetsEncryptCert.ps1` in the container for Let's Encrypt.
+`tools/Submit-C360Renewal.ps1` for AD CS or `New-C360LetsEncryptCert.ps1` in the container for Let's Encrypt.
+For AD CS, certreq submits over the network to `C360_CA_CONFIG` ("host\CA name") as `C360_CA_ADMIN_USER`. With that
+login in the vault (`C360_CA_ADMIN_SECRET`) it starts like `runas /netonly` without typing; otherwise runas asks for
+the password. The CA chain is built on the Docker host from the certificates' AIA addresses and `C360_CA_FILES_DIR`.
+When the CA runs as a Hyper-V VM on the Docker host (`C360_CA_VM`), it submits inside that VM instead.
 
 ### AD CS hardening audit
-On the Docker host, in PowerShell 7 as administrator, from the c360 folder:
+On the Docker host, in PowerShell 7, from the c360 folder:
 ```powershell
-pwsh -File .\tools\Invoke-C360AdcsAudit.ps1            # one audit now, into data\inbox\adcsaudit-<COMPUTER>.json
-pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install   # plus the task "c360 AD CS audit": every 15 min, each CA once a day after 04:23
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Server ca01.contoso.example   # one CA now, over the network
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1                                # every target in the list
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install                       # plus the task "c360 AD CS audit": every 15 min, each CA once a day after 04:23
 ```
-When the CA runs as a Hyper-V VM on the Docker host (`C360_CA_VM`, `C360_CA_ADMIN_USER`, `C360_CA_ADMIN_SECRET` in
-`.env`, the same login the AD CS renewal submit uses), it reads inside the VM over PowerShell Direct: certificate
-templates, enrollment services and PKI container permissions from Active Directory (LDAP), the CA's policy and
-interface flags and permissions from its registry, and the web enrollment settings from IIS (`appcmd list`). It changes
-nothing. On a domain-joined CA server, `-Local` runs the same reads there.
+Add each CA on the page **AD CS targets** with its server name (full DNS name) and the vault secret that holds its
+login. The audit changes nothing. It reads three ways, chosen per target:
+
+- **Over the network** (default; the Docker host may be outside the domain). The reads run in a process whose network
+  logons use the target's login, like `runas /netonly` but without typing a password: certificate templates,
+  enrollment services and PKI container permissions over LDAP; the CA's policy and interface flags, permissions, key
+  storage and CRL schedule over remote registry; CRL files from the `CertEnroll` share; issued certificates from the
+  CA database through the CA's own interface; web enrollment and the enrollment web services with one unauthenticated
+  HTTP and HTTPS request each. No remoting, and nothing runs on the CA.
+- **Hyper-V VM on the Docker host** (`C360_CA_VM`, `C360_CA_ADMIN_USER`, `C360_CA_ADMIN_SECRET` in `.env`): the same
+  reads inside the VM over PowerShell Direct, plus IIS settings from `appcmd list` and the audit policy from `auditpol`.
+  Needs PowerShell 7 as administrator.
+- **`-Local`** on a domain-joined CA server: the same reads there.
+
+#### Audit over the network: setup
+
+The login can be a read-only domain account; it needs no admin rights anywhere.
+
+**Step 1. Let the account read the CA's registry remotely**
+Machine: **the CA server** · Shell: **Windows PowerShell 5.1, Run as administrator** · Folder: any
+
+Save the current permissions first (for undo):
+
+```powershell
+(Get-Acl 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurePipeServers\winreg').Sddl | Set-Content C:\Windows\Temp\winreg-before.sddl
+```
+
+Add read for the account (this key and its subkeys only):
+
+```powershell
+$k = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurePipeServers\winreg'
+$acl = Get-Acl $k
+$acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule('CONTOSO\svc-read', 'ReadKey', 'ContainerInherit', 'None', 'Allow')))
+Set-Acl $k $acl
+```
+
+To undo: `$a = Get-Acl $k; $a.SetSecurityDescriptorSddlForm((Get-Content C:\Windows\Temp\winreg-before.sddl)); Set-Acl $k $a`.
+The CA's own "Read" permission is already there: Authenticated Users have Request Certificates, which implies Read.
+
+**Step 2. Install the Certificate Services tools on the Docker host** (the issued-certificates read needs them)
+Machine: **the Docker host** · Shell: **Windows PowerShell 5.1, Run as administrator** · Folder: any
+
+```powershell
+Add-WindowsCapability -Online -Name Rsat.CertificateServices.Tools~~~~0.0.1.0
+```
+
+**Step 3. Store the login in the vault**
+Machine: **the Docker host** · Shell: **PowerShell 7, not elevated** · Folder: the c360 folder
+
+```powershell
+Set-Secret -Vault c360 -Name ca-read -Secret (Get-Credential CONTOSO\svc-read)
+```
+
+**Step 4. Audit once, then add the target and the task**
+Machine: **the Docker host** · Shell: **PowerShell 7, not elevated** · Folder: the c360 folder
+
+```powershell
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Server ca01.contoso.example -Secret ca-read
+pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -Install
+```
+
+Then on the page **AD CS targets**, add the CA: server `ca01.contoso.example`, vault secret `ca-read`.
+
+What the network audit cannot see from outside the CA: Extended Protection on IIS (the KB5005413 row shows
+**Unknown**, and no ESC8 finding is raised for it alone; plain HTTP answering is still caught) and the Windows audit
+policy (`auditpol`). CDP and AIA addresses are fetched from the Docker host, not from the CA. Run the audit with
+`-Local` on the CA when you need those.
 
 Locksmith cross-check: fetch the pinned Locksmith script once (it lands in `data\tools\Invoke-Locksmith.ps1`, SHA-256
 checked against the value in the script, and is checked again on every run):
 ```powershell
 pwsh -File .\tools\Invoke-C360AdcsAudit.ps1 -GetLocksmith
 ```
-Each audit then passes it to the CA as text and runs it from memory with `-Mode 2 -Scans All` into a temp folder that
+Each audit then runs it from memory (inside the CA for Hyper-V and `-Local` targets, on the Docker host for network
+targets, where it needs the ActiveDirectory module there) with `-Mode 2 -Scans All` into a temp folder that
 is deleted afterwards; nothing is installed on the CA. Locksmith's fix mode (Mode 4) is never used. Locksmith needs the
 ActiveDirectory PowerShell module on the CA (RSAT-AD-PowerShell; it is there on a CA that is also a domain controller).
 When it is missing, c360 skips Locksmith and says so on the page; it never installs RSAT. `-NoLocksmith` skips it for

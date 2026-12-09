@@ -9,8 +9,11 @@
     C360_SECRET_VAULT holds the CA admin login C360_CA_ADMIN_SECRET): the CSR is copied into the CA VM over
     PowerShell Direct (the local Hyper-V channel; no network remoting, no WinRM) and certreq -submit runs there against
     the local CA as C360_CA_ADMIN_USER. The password is read from the vault and never shown or typed.
-  - runas /netonly (-Method RunAs, or when there is no CA VM here): certreq runs on this computer and authenticates to
-    the CA as -User (C360_CA_ADMIN_USER); you type that password into runas.
+  - Network (-Method RunAs, or when there is no CA VM here, for example a Docker host outside the domain): certreq
+    runs on this computer and submits to the CA over its RPC interface (certreq -submit -config "host\CA name"),
+    authenticating as -User (C360_CA_ADMIN_USER). With that login in the vault (C360_CA_ADMIN_SECRET as a
+    PSCredential, or a password with C360_CA_ADMIN_USER), certreq starts like runas /netonly without typing; otherwise
+    runas asks you for the password. The CA chain is built on this computer (AIA download plus C360_CA_FILES_DIR).
   Defaults come from .env next to compose.yaml (parameters override them):
     C360_CA_VM            Hyper-V VM that runs the CA (empty = runas only)
     C360_CA_ADMIN_USER    CA admin account, for example CONTOSO\CAAdmin
@@ -18,6 +21,7 @@
     C360_SECRET_VAULT     SecretManagement vault (default c360)
     C360_CA_TEMPLATES     templates to try, in order (default WebServer)
     C360_CA_FILES_DIR     optional folder of CA certificate files (*.crt) to add to the saved CA chain
+    C360_CA_CONFIG        the CA as "host\CA name" for the network route (else LAB_PKI_IP + the CA name from the inventory)
     LAB_PKI_IP            CA host for -CaConfig when it is not given (the CA name comes from the inventory)
   Result: data\csr\renewals\<id>.cer next to the CSR. The renewal script waiting on the target computer then
   downloads and installs it by itself. Nothing else changes on this computer or the CA.
@@ -49,6 +53,8 @@ $User = $User ? $User : $dotenv.C360_CA_ADMIN_USER
 $AdminSecret = $dotenv.C360_CA_ADMIN_SECRET ? $dotenv.C360_CA_ADMIN_SECRET : 'ca-admin'
 $Templates = @(($dotenv.C360_CA_TEMPLATES ? $dotenv.C360_CA_TEMPLATES : 'WebServer') -split '[,;]' | ForEach-Object Trim | Where-Object { $_ })
 $LabCaDir = $LabCaDir ? $LabCaDir : $dotenv.C360_CA_FILES_DIR
+$CaConfig = $CaConfig ? $CaConfig : $dotenv.C360_CA_CONFIG
+. (Join-Path $PSScriptRoot 'C360.NetOnly.ps1')
 $dir = Join-Path $Repo 'data\csr\renewals'
 $csr = Join-Path $dir "$Id.csr"; $cer = Join-Path $dir "$Id.cer"; $log = Join-Path $dir "$Id.submit.log"; $cmd = Join-Path $dir "$Id.submit.cmd"
 if (-not (Test-Path $csr)) { throw "No CSR for renewal $Id yet ($csr). The target computer sends it first." }
@@ -137,8 +143,31 @@ if ($Method -ne 'RunAs') {
         throw "Submit failed (see above). A different template: add -Template <name>, or set C360_CA_TEMPLATES in .env."
     }
     if ($Method -eq 'LabVM') { throw "CA VM route not available: VM '$VMName' $(if ($vm) { 'found' } else { 'not found (set C360_CA_VM)' }), vault '$Vault' secret '$AdminSecret' $(if ($secret) { 'found' } else { 'not found' }), CA admin user $(if ($User) { $User } else { 'not set (C360_CA_ADMIN_USER)' })." }
-    if ($chainOnly) { throw "Already issued ($cer); fetching only its CA chain needs the CA VM route (C360_CA_VM visible, vault login present)." }
-    Write-Host "CA VM route not available (VM $(if (-not $VMName) { 'not set (C360_CA_VM)' } elseif ($vm) { "'$VMName' found" } else { "'$VMName' not visible: if it runs here, use an elevated PowerShell 7 window" }); vault login $(if ($secret) { 'found' } else { 'not found' })). Using runas /netonly." -ForegroundColor Yellow
+    Write-Host "CA VM route not available (VM $(if (-not $VMName) { 'not set (C360_CA_VM)' } elseif ($vm) { "'$VMName' found" } else { "'$VMName' not visible: if it runs here, use an elevated PowerShell 7 window" })). Submitting over the network." -ForegroundColor Yellow
+}
+
+# The issued certificate's CA chain, built on this computer: certificates from C360_CA_FILES_DIR plus what the
+# certificates' AIA addresses point to. Public certificates only. Writes $chainPem; returns the chain status text.
+function Save-LocalChain {
+    $x = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cer)
+    $ch = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+    $ch.ChainPolicy.RevocationMode = 'NoCheck'
+    $ch.ChainPolicy.DisableCertificateDownloads = $false
+    if ($LabCaDir) { Get-ChildItem -LiteralPath $LabCaDir -Filter *.crt -ErrorAction SilentlyContinue | ForEach-Object { try { [void]$ch.ChainPolicy.ExtraStore.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($_.FullName)) } catch { } } }
+    $null = $ch.Build($x)
+    $ders = @($ch.ChainElements | Select-Object -Skip 1 | ForEach-Object { [Convert]::ToBase64String($_.Certificate.RawData) })
+    if ($ders.Count) {
+        ($ders | ForEach-Object { "-----BEGIN CERTIFICATE-----`n$(($_ -split '(.{64})' | Where-Object { $_ }) -join "`n")`n-----END CERTIFICATE-----`n" }) -join '' |
+            Set-Content -LiteralPath $chainPem -Encoding ascii -NoNewline
+        $ders | ForEach-Object { Write-Host "        CA chain: $([System.Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($_)).Subject)" }
+    }
+    (@($ch.ChainStatus | ForEach-Object { "$($_.Status): $("$($_.StatusInformation)".Trim())" }) -join '; ')
+}
+if ($chainOnly) {
+    $st = Save-LocalChain
+    if (-not (Test-Path $chainPem)) { throw "Could not build the CA chain on this computer ($st). Put the CA certificate files (*.crt) in a folder and set C360_CA_FILES_DIR in .env, then run again." }
+    Write-Host "`nSaved the CA chain for renewal $Id. On $($r.target), run the renewal command again; add -TrustLabCA if it lists CAs this computer does not trust." -ForegroundColor Green
+    return
 }
 
 if (-not $CaConfig) {
@@ -155,7 +184,11 @@ if (-not $CaConfig) {
 if (-not $Template) { $Template = $Templates[0] }
 if (-not $User) { throw 'No CA admin account: pass -User DOMAIN\name or set C360_CA_ADMIN_USER in .env.' }
 if ($CaConfig -notmatch '^[^\\"]+\\[^\\"]+$') { throw '-CaConfig must look like "host\CA name".' }
-Write-Host "CA: $CaConfig   template: $Template   CA login: $User (runas /netonly)"
+$login = $null
+$vaultSecret = if (Get-Command Get-Secret -ErrorAction SilentlyContinue) { Get-Secret -Vault $Vault -Name $AdminSecret -ErrorAction SilentlyContinue }
+if ($vaultSecret -is [pscredential]) { $login = $vaultSecret; $User = $login.UserName } elseif ($vaultSecret) { $login = [pscredential]::new($User, $vaultSecret) }
+$vaultSecret = $null
+Write-Host "CA: $CaConfig   template: $Template   CA login: $User ($(if ($login) { "from vault $Vault" } else { 'runas /netonly, typed' }))"
 
 @"
 @echo off
@@ -163,15 +196,23 @@ certreq.exe -submit -q -config "$CaConfig" -attrib "CertificateTemplate:$Templat
 echo EXIT=%ERRORLEVEL%>> "$log"
 "@ | Set-Content -LiteralPath $cmd -Encoding ascii
 Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
-Write-Host "`nrunas asks for the password of $User (typed here, not stored):" -ForegroundColor Cyan
-& runas.exe /netonly /user:$User "cmd.exe /c `"$cmd`""
-if ($LASTEXITCODE) { throw "runas failed (exit $LASTEXITCODE): wrong password or user name?" }
+if ($login) {
+    try { $code = Invoke-C360NetOnly -Credential $login -FilePath "$env:windir\System32\cmd.exe" -ArgumentList @('/c', $cmd) -WorkingDirectory $dir -TimeoutMinutes ([math]::Ceiling($WaitSeconds / 60)) }
+    finally { $login = $null }
+    if ($code -eq -1) { Write-Host "certreq ran past $WaitSeconds seconds and was stopped." -ForegroundColor Yellow }
+} else {
+    Write-Host "`nrunas asks for the password of $User (typed here, not stored):" -ForegroundColor Cyan
+    & runas.exe /netonly /user:$User "cmd.exe /c `"$cmd`""
+    if ($LASTEXITCODE) { throw "runas failed (exit $LASTEXITCODE): wrong password or user name?" }
+}
 
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while (-not ((Test-Path $log) -and (Select-String -LiteralPath $log -Pattern '^EXIT=' -Quiet)) -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
 Remove-Item -LiteralPath $cmd -ErrorAction SilentlyContinue
 $out = if (Test-Path $log) { Get-Content -LiteralPath $log -Raw } else { '' }
 if (Test-Path $cer) {
+    $st = Save-LocalChain
+    if (-not (Test-Path $chainPem)) { Write-Host "        No CA chain saved ($st). Set C360_CA_FILES_DIR to a folder of CA certificate files (*.crt) and run this again to add it." -ForegroundColor Yellow }
     Show-Issued
 } elseif ($out -match 'RequestId:\s*(\d+)' -and $out -match 'pending|Taken Under Submission') {
     Write-Host "`nThe CA put request $($Matches[1]) under review. Approve it on the CA, then on this PC: certreq -retrieve -config `"$CaConfig`" $($Matches[1]) `"$cer`"" -ForegroundColor Yellow
