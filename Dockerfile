@@ -5,7 +5,7 @@
 FROM node:22-bookworm-slim
 
 # PowerShell 7.6 is the current LTS (7.4 support ended Nov 2026); newer patch releases carry .NET security fixes.
-ARG PWSH_VERSION=7.6.10
+ARG PWSH_VERSION=7.6.11
 ARG POSHACME_MIN_VERSION=4.24.0
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \

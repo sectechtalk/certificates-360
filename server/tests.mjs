@@ -169,7 +169,7 @@ export async function testCertificate(der, scriptId, { pool = [], fetchImpl = fe
   }
   if (parts.has('crl')) checks.push(...await crlChecks(cert, issuer, opts, now));
   if (parts.has('ocsp')) checks.push(...await ocspChecks(cert, issuer, opts, isLE));
-  if (script.host) checks.push(check('Windows checks', 'info', `queued for the ${HOST} host runner; results appear below when it picks the request up (within a minute)`));
+  if (script.host) checks.push(check('Windows checks', 'info', `queued for the ${HOST} host runner; results appear below when it picks the request up (within 2 minutes)`));
   return { kind: 'certificate', script: scriptId, scriptName: script.name, ranAt: new Date().toISOString(), ranOn: 'c360 container',
     properties: properties(cert), checks, commands: commandsFor(cert, chain, name),
     chainPem: chain.map(c => ({ subject: c.x.subject.replace(/\n/g, ', '), sha1: c.x.fingerprint.replace(/:/g, ''), pem: c.x.toString() })) };

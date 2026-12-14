@@ -1663,7 +1663,7 @@ function renderCertTest() {
   return wrap;
 }
 function hostView(h) {
-  if (h.state !== 'done') return el('p', { class: 'small busy-text' }, `Queued. The ${state.hostName} host runner picks it up within a minute...`);
+  if (h.state !== 'done') return el('p', { class: 'small busy-text' }, `Queued. The ${state.hostName} host runner picks it up within 2 minutes...`);
   return el('div', {}, el('p', { class: 'small' }, `Ran on ${h.ranOn} as ${h.ranAs} at ${new Date(h.ranAt).toLocaleString()}`), checkList(h.checks),
     h.certutil ? el('details', {}, el('summary', {}, 'certutil -verify -urlfetch output'), el('pre', {}, h.certutil)) : null);
 }

@@ -5,7 +5,7 @@
   certutil -verify -urlfetch, a .NET chain build in machine context with online revocation, and where each chain
   certificate sits in this computer's stores (Root, AuthRoot, CA, Disallowed). Writes data\tests\results\<id>.json.
 .DESCRIPTION
-  Read-only: it never imports, trusts or deletes a certificate. Runs every minute as a scheduled task
+  Read-only: it never imports, trusts or deletes a certificate. Runs every 2 minutes as a scheduled task
   ("c360 host tests", registered by scripts\Initialize-C360Host.ps1 -Apply). No listener, no remoting.
 .EXAMPLE
   pwsh -NoProfile -File .\tools\Invoke-C360HostTests.ps1        # process whatever is queued, once

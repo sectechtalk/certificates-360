@@ -69,6 +69,7 @@ param(
     [string]$TaskName = 'c360 public TLS renewal'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'C360.LocalModules.ps1')   # modules on this computer before OneDrive copies
 $Arm = 'https://management.azure.com'
 $AppApi = 'api-version=2024-03-01'
 $AuthApi = 'api-version=2022-04-01'
@@ -89,6 +90,8 @@ function Fail($m, $fix) { $script:fails++; Log "FAIL  $m" Red; if ($fix) { Log "
 function Warn($m) { Log "WARN  $m" Yellow }
 function Plan($m) { Log "WOULD $m" Cyan }
 function Did($m) { Log "DONE  $m" Green }
+# Any error that stops the script goes to the log too, so a failed 3 AM renewal shows why (not only "0x1").
+trap { Log "FAIL  stopped: $($_.Exception.Message)" Red; exit 1 }
 
 # ---------------- settings ----------------
 $dotenv = @{}
@@ -121,13 +124,16 @@ Log "== c360 public TLS on $env:COMPUTERNAME ($mode)  hosts: $(($targets | ForEa
 
 # ---------------- prerequisites ----------------
 if (-not (Get-Command Get-Secret -ErrorAction SilentlyContinue)) { throw 'Microsoft.PowerShell.SecretManagement is not installed.' }
-$pa = Get-Module -ListAvailable Posh-ACME | Sort-Object Version -Descending | Select-Object -First 1
+$pa = Get-Module -ListAvailable Posh-ACME -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
 if (-not $pa -or $pa.Version -lt $MinPoshAcme) {
     if ($Renew -or $CheckOnly) { throw "Posh-ACME $MinPoshAcme or later is needed (found $($pa.Version)). Run this once without -Renew/-CheckOnly." }
     Log "Installing Posh-ACME $MinPoshAcme or later for this user (PowerShell Gallery; existing Let's Encrypt state is kept)..."
     Install-Module Posh-ACME -Scope CurrentUser -Force -MinimumVersion $MinPoshAcme
 }
-Import-Module Posh-ACME -MinimumVersion $MinPoshAcme
+# Newest installed copy first: a copy in a OneDrive-synced Documents folder can be a cloud-only placeholder that
+# fails to load at 3 AM ("The cloud file provider is not running"), while one in Program Files always loads.
+$pa = Get-Module Posh-ACME -ListAvailable | Where-Object Version -ge $MinPoshAcme | Sort-Object Version -Descending | Select-Object -First 1
+if ($pa) { Import-Module $pa.Path } else { Import-Module Posh-ACME -MinimumVersion $MinPoshAcme }
 function VaultGet($name) { try { Get-Secret -Vault $Vault -Name $name -ErrorAction Stop } catch { $null } }
 function Plain($s) { if ($s -is [securestring]) { ConvertFrom-SecureString $s -AsPlainText } else { [string]$s } }
 
@@ -158,7 +164,7 @@ function AzToken($resource) {
     $script:tokens[$resource]
 }
 if (-not $useSp) {
-    if (-not (Get-Module -ListAvailable Az.Accounts)) { Log 'Installing Az.Accounts for this user (PowerShell Gallery)...'; Install-Module Az.Accounts -Scope CurrentUser -Force }
+    if (-not (Get-Module -ListAvailable Az.Accounts -ErrorAction SilentlyContinue)) { Log 'Installing Az.Accounts for this user (PowerShell Gallery)...'; Install-Module Az.Accounts -Scope CurrentUser -Force }
     Import-Module Az.Accounts
     try { Update-AzConfig -EnableLoginByWam $false -Scope Process -WarningAction SilentlyContinue | Out-Null } catch {}
     $ctx = Get-AzContext
@@ -553,7 +559,8 @@ $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($Apply) {
     $pwsh = (Get-Process -Id $PID).Path
     $arg = "-NoProfile -NonInteractive -File `"$(Join-Path $Repo 'tools\Invoke-C360PublicTls.ps1')`" -Renew"
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
+    . (Join-Path $PSScriptRoot 'C360.TaskAction.ps1')   # conhost --headless: no console window on the desktop
+    $action = New-C360TaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
     $trigger = New-ScheduledTaskTrigger -Daily -At '03:17'
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description 'c360: renew Let''s Encrypt certificates for public Container Apps and rebind them' -Force | Out-Null

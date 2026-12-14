@@ -251,7 +251,7 @@ Left navigation → **Tests**.
   PowerShell commands built for that certificate (certutil -verify -urlfetch, X509Chain, trust-store lookup by
   thumbprint, CRL download, CAPI2 log).
 * **Windows script**: the container drops a request in `data/tests/requests`; the scheduled task
-  `c360 host tests` on the Docker host (`tools/Invoke-C360HostTests.ps1`, every minute, as the signed-in user) runs
+  `c360 host tests` on the Docker host (`tools/Invoke-C360HostTests.ps1`, every 2 minutes, no console window, as the signed-in user) runs
   certutil -verify -urlfetch, a machine-context X509Chain with online revocation, and looks up each chain
   certificate in LocalMachine Root / AuthRoot / CA / Disallowed, then writes `data/tests/results/<id>.json`.
   Two folders, no listener, no remoting. Other PCs get the same runner when they get collectors.

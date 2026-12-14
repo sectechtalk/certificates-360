@@ -36,6 +36,7 @@ $Source = @($Source | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Tri
 $bad = $Source | Where-Object { $_ -notin $valid }
 if ($bad) { throw "Unknown source(s): $($bad -join ', '). Valid: $($valid -join ', ')" }
 Import-Module (Join-Path $PSScriptRoot 'C360.Collector.psm1') -Force
+if ($IsWindows) { . (Join-Path $PSScriptRoot '..\tools\C360.LocalModules.ps1') }   # modules on this computer before OneDrive copies
 if (-not (Test-Path $ConfigPath)) {
     Write-Warning "No $ConfigPath; using c360.config.sample.json. Copy it to c360.config.json to change settings."
     $ConfigPath = Join-Path $PSScriptRoot 'c360.config.sample.json'

@@ -225,7 +225,7 @@ that browser (`public/favorites.js`).
   TLS check and keeps the AD CS findings tracker and the risk register.
 - **Windows host**: scheduled tasks, because a Linux container can't see Windows stores or the host's vault.
   `c360 windows collector` (hourly) runs `windows` (certificate stores and TPM keys), `servicenow` (revocation
-  requests; leave it out with `C360_SERVICENOW=off` in `.env`) and `secrets` (vault and secret-file names). `c360 host tests` (every minute) answers Windows test
+  requests; leave it out with `C360_SERVICENOW=off` in `.env`) and `secrets` (vault and secret-file names). `c360 host tests` (every 2 minutes) answers Windows test
   requests through two folders. `c360 AD CS audit` (every 15 minutes) audits each CA on the AD CS targets list once a
 day. No listener, no remoting.
 - **Target computers** for renewals run the renewal agent (or Defender Live Response runs it). They call c360 over
@@ -388,6 +388,19 @@ back whenever Docker starts. On a Windows host with Docker Desktop, turn on "Sta
 and make sure the account that runs it signs in after a restart (or c360 stays down until someone does). To update:
 `git pull`, then `docker compose up -d --build`, then check that `docker ps --filter name=c360` shows **healthy**.
 
+**Move c360 to another Docker host.** The image never holds secrets or the Luna client; they live on the host. Two
+scripts carry them over in one encrypted file (AES-256-GCM, key from a passphrase you type on both computers; nothing
+is printed but names and counts):
+```powershell
+# old host, c360 folder: vault secrets, .env, config, Luna client, Posh-ACME, TLS and lab-inventory folders, datapwsh -NoProfile -File tools\Export-C360Move.ps1 -Path 'D:\move\c360-host.c360bundle'
+# new host, c360 folder (git pull first): restores them, points .env at .\local\, deletes the bundle
+pwsh -NoProfile -File tools\Import-C360Move.ps1 -Path 'D:\move\c360-host.c360bundle'
+pwsh -NoProfile -File scripts\Initialize-C360Host.ps1 -Apply
+docker compose up -d --build
+```
+Then stop c360 on the old host (`docker compose down`) and remove its two scheduled tasks, so two hosts don't
+collect at once. If the bundle went through a synced drive, empty that drive's trash.
+
 Site-specific values never live in the code: `.env` and `config/c360.container.json` hold them and are never
 committed. The `renewal` block of the container config sets what the Renewals page tells people to run: `serverUrl`
 (how other computers reach c360), `agentScript` (where they find `Request-C360Renewal.ps1`, for example a share),
@@ -498,8 +511,11 @@ Add-WindowsCapability -Online -Name Rsat.CertificateServices.Tools~~~~0.0.1.0
 Machine: **the Docker host** · Shell: **PowerShell 7, not elevated** · Folder: the c360 folder
 
 ```powershell
-Set-Secret -Vault c360 -Name ca-read -Secret (Get-Credential CONTOSO\svc-read)
+Set-Secret -Vault c360 -Name ca-read -Secret (Get-Credential svc-read@contoso.example)
 ```
+
+Use the full name (`name@domain`). A Docker host outside the domain cannot find Kerberos for a short `DOMAIN\name`;
+the audit converts that form for you, but the full name is clearer.
 
 **Step 4. Audit once, then add the target and the task**
 Machine: **the Docker host** · Shell: **PowerShell 7, not elevated** · Folder: the c360 folder

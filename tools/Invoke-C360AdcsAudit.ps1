@@ -119,7 +119,8 @@ if ($Install) {
     if (-not $isAdmin) { Write-Host 'Not elevated: the task runs without elevation, which is enough for network and local targets (Hyper-V targets need an elevated -Install).' -ForegroundColor Yellow }
     $pwsh = (Get-Process -Id $PID).Path
     $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$(Join-Path $Repo 'tools\Invoke-C360AdcsAudit.ps1')`" -Repo `"$Repo`" -Scheduled"
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
+    . (Join-Path $PSScriptRoot 'C360.TaskAction.ps1')   # conhost --headless: no console window on the desktop
+    $action = New-C360TaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(8) -RepetitionInterval (New-TimeSpan -Minutes 15)
     $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel $(if ($isAdmin) { 'Highest' } else { 'Limited' })
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -StartWhenAvailable
@@ -166,7 +167,10 @@ $audit = {
     $hklm = $null
     if ($remote) {
         try { $hklm = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [string]$Opt.server) }
-        catch { [void]$errors.Add("remote registry on $($Opt.server): $($_.Exception.Message) (the login needs read on the CA's winreg key, and the Remote Registry service must run)") }
+        catch {
+            $why = $(if ($_.Exception.Message -match 'network path was not found') { 'this computer cannot resolve or reach the CA over SMB (DNS, or TCP 445 blocked)' } else { "the login needs read on the CA's winreg key, and the Remote Registry service must run" })
+            [void]$errors.Add("remote registry on $($Opt.server): $($_.Exception.Message) ($why)")
+        }
     }
     # One registry key's values (path below HKLM), here or on the CA. Throws when the key is missing or unreadable.
     function Get-RegItem([string]$sub) {
@@ -224,7 +228,12 @@ $audit = {
         $rootDse = Get-De 'RootDSE'
         $config = [string]$rootDse.configurationNamingContext
         $schemaNc = [string]$rootDse.schemaNamingContext
-    } catch { [void]$errors.Add("Active Directory not reachable from $($env:COMPUTERNAME): $($_.Exception.Message)"); $out.errors = @($errors); return ($out | ConvertTo-Json -Depth 10 -Compress) }
+        # [adsi] binds lazily: a domain that cannot be found shows up as empty values, not an exception.
+        if (-not $config) { throw "no answer from $(if ($remote) { $Opt.domain } else { 'the domain' }) (check that this computer resolves it in DNS and reaches a DC on port 389)" }
+    } catch {
+        [void]$errors.Add("Active Directory not reachable from $($env:COMPUTERNAME): $($_.Exception.Message)")
+        $out.errors = @($errors); return ($out | ConvertTo-Json -Depth 10 -Compress)
+    }
     $pks = "CN=Public Key Services,CN=Services,$config"
     try {
         if ($remote) {
@@ -359,7 +368,7 @@ $audit = {
         $msv = try { Get-RegItem 'SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0' } catch { $null }
         $lsa = try { Get-RegItem 'SYSTEM\CurrentControlSet\Control\Lsa' } catch { $null }
         if ($localCa) { $localCa.web = $web; $localCa.ntlm = @{ restrictReceiving = $msv.RestrictReceivingNTLMTraffic; lmCompatibilityLevel = $lsa.LmCompatibilityLevel } }
-    } elseif ($remote) { [void]$errors.Add("$caHost CA registry not readable over remote registry: only Active Directory was read. Grant the login read on the CA's winreg key (README, AD CS audit).") }
+    } elseif ($remote -and $hklm) { [void]$errors.Add("$caHost CA registry not readable over remote registry: only Active Directory was read. Grant the login read on the CA's winreg key (README, AD CS audit).") }
     else { [void]$errors.Add("$($env:COMPUTERNAME) is not a CA (no CertSvc configuration): only Active Directory was read") }
 
     # ---- Enrollment services (every CA in the forest) ----
@@ -643,6 +652,7 @@ function Get-LocksmithText {
 
 # ---- The targets list (data\tests\adcs-targets.json), its run state and the run requests from the c360 page ----
 Import-Module (Join-Path $Repo 'collectors\C360.Collector.psm1') -Force
+. (Join-Path $PSScriptRoot 'C360.LocalModules.ps1')   # modules on this computer before OneDrive copies
 . (Join-Path $PSScriptRoot 'C360.NetOnly.ps1')
 function Read-JsonFile($path) { if (Test-Path -LiteralPath $path) { try { return (Get-Content -Raw -LiteralPath $path) | ConvertFrom-Json -AsHashtable } catch { Write-Host "Problem: $path is not valid JSON: $($_.Exception.Message)" -ForegroundColor Yellow } }; $null }
 function Write-JsonFile($path, $value) {
@@ -695,6 +705,9 @@ function Invoke-AdcsTarget {
             if (-not $T.server) { throw "target '$($T.id)' names no CA server." }
             if (-not (Get-TargetDomain $T)) { throw "target '$($T.id)': give the CA server's full DNS name (for example ca01.contoso.example)." }
             $cred = Get-TargetCredential $T
+            # Outside the domain, Kerberos cannot find a KDC for a short (NetBIOS) domain name, and LDAP then refuses
+            # the login. DOMAIN\name becomes name@<target domain> (always valid: sAMAccountName@domain DNS name).
+            if ($cred.UserName -match '^([^\\.]+)\\(.+)$') { $n = $Matches[2]; $cred = [pscredential]::new("$n@$(Get-TargetDomain $T)", $cred.Password) }
             Write-Host "AD CS audit of $($T.server) over the network as $($cred.UserName), read-only."
             $child = [ordered]@{ id = $T.id; name = $T.name; owner = $T.owner; connect = 'network'; server = $T.server; domain = (Get-TargetDomain $T) }
             $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($child | ConvertTo-Json -Compress)))

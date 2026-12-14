@@ -117,6 +117,8 @@ if (Test-Path $LunaLinuxClient) {
 
 $taskName = 'c360 windows collector'
 $pwsh = (Get-Command pwsh).Source
+# Every task starts pwsh through conhost.exe --headless, so no console window flashes on the desktop.
+. (Join-Path $Repo 'tools\C360.TaskAction.ps1')
 # C360_SERVICENOW=off in .env leaves ServiceNow out of the hourly task (for example while the developer instance is
 # disconnected) and removes its last report from the inbox, so the Revocations page and the checks stop showing a stale error.
 $snOff = "$($dotenv.C360_SERVICENOW)" -match '^(off|false|0|no)$'
@@ -126,9 +128,9 @@ if ($snOff) {
     if ($Apply) { Get-ChildItem (Join-Path $Repo 'data\inbox') -Filter 'servicenow-*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force }
 }
 $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -File `"$Repo\collectors\Invoke-C360Collect.ps1`" -Source $sources -Inbox `"$Repo\data\inbox`""
-Step "scheduled task '$taskName': hourly, as $env:USERNAME, only when signed in: $pwsh $arg"
+Step "scheduled task '$taskName': hourly, as $env:USERNAME, only when signed in, no window: $pwsh $arg"
 if ($Apply) {
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg
+    $action = New-C360TaskAction -Execute $pwsh -Argument $arg
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 1)
     # -NonInteractive above: a prompt (for example a locked vault asking for its password) fails at once instead of
     # waiting forever in a hidden window. The time limit stops a stuck run so the next hourly run is not skipped.
@@ -138,10 +140,11 @@ if ($Apply) {
 
 $testTask = 'c360 host tests'
 $testArg = "-NoProfile -WindowStyle Hidden -File `"$Repo\tools\Invoke-C360HostTests.ps1`""
-Step "scheduled task '$testTask': every minute, as $env:USERNAME, only when signed in: $pwsh $testArg"
+# Every 2 minutes: answers a Windows check from the Tests page within 2 minutes without starting PowerShell 1,440 times a day.
+Step "scheduled task '$testTask': every 2 minutes, as $env:USERNAME, only when signed in, no window: $pwsh $testArg"
 if ($Apply) {
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $testArg
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $action = New-C360TaskAction -Execute $pwsh -Argument $testArg
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2)
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     Register-ScheduledTask -TaskName $testTask -Action $action -Trigger $trigger -Settings $settings -Description 'c360: answers dashboard test requests (certutil, trust stores; read-only)' -Force | Out-Null
 }

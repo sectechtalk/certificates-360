@@ -7,3 +7,5 @@ dc2f8e47618e4a00ab665990b58ff6f25e42973b:public/nav-sections.js:generic-api-key:
 30b88c2451074612c2a8bac887b85f6a4e7957dc:tools/Connect-C360Aws.ps1:generic-api-key:179
 # favorites.js: FAV_KEY holds the localStorage key name 'c360.favorites', not a credential (PR #75; the line now carries gitleaks:allow).
 c33cab5fde479c31d5d4b5ece7b8020e2f6dc1ee:public/favorites.js:generic-api-key:5
+# Import-C360Move.ps1: the list of vault secret NAMES c360 uses ('aws-c360-collector' etc.), not values (PR #98; the line is now one name per line and no longer matches).
+4ad19105078612b65582ec3c65ea739466e30b9e:tools/Import-C360Move.ps1:generic-api-key:52

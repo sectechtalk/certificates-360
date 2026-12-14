@@ -250,7 +250,8 @@ switch ($mode) {
     'Schedule' {
         $pwsh = (Get-Command pwsh).Source
         $arg = "-NoProfile -NonInteractive -File `"$PSCommandPath`" -Dispatch -NoWait"
-        $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
+        . (Join-Path $PSScriptRoot 'C360.TaskAction.ps1')   # conhost --headless: no console window on the desktop
+        $action = New-C360TaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
         $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)

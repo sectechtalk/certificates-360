@@ -1,4 +1,4 @@
-// Hand-off to the Windows host runner (tools/Invoke-C360HostTests.ps1, scheduled task on the Docker host, every minute).
+// Hand-off to the Windows host runner (tools/Invoke-C360HostTests.ps1, scheduled task on the Docker host, every 2 minutes).
 // The container can't see Windows trust stores or run certutil, so it drops a request file; the runner on the
 // host answers with a result file. Shared folder: data/tests (<repo>\data\tests on the host). No network
 // listener, no remoting: just two folders.

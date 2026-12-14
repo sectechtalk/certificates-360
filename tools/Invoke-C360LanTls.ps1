@@ -10,7 +10,8 @@
   any computer, and with a DNS-01 challenge c360 never has to be reachable from the internet.
   Run it yourself on the c360 Docker host in PowerShell 7, in the c360 folder's tools. Nothing secret is printed.
     1. GoDaddy DNS: an A record <HostName> -> <Address> (your LAN address; only computers on that LAN can connect).
-       It refuses to change an existing A or CNAME record that points somewhere else. The record is public DNS, so the
+       It refuses to change an existing A or CNAME record that points somewhere else, except its own record when c360
+       moved to another Docker host (the record still holds the address the last -Apply saved in config/lan-tls.json). The record is public DNS, so the
        name and the private address are visible to anyone who looks it up; nothing else about the network is.
     2. Let's Encrypt certificate (EC P-384) through Posh-ACME with the GoDaddy DNS plugin (the same GoDaddy credential
        and Let's Encrypt account as tools/Invoke-C360PublicTls.ps1, read from the SecretManagement vault). Posh-ACME
@@ -46,6 +47,7 @@ param(
     [string]$TaskName = 'c360 LAN TLS renewal'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'C360.LocalModules.ps1')   # modules on this computer before OneDrive copies
 $MinPoshAcme = [version]'4.34.0'
 $GdKeyName = 'godaddy-api-key'; $GdSecretName = 'godaddy-api-secret'; $GdPatName = 'godaddy-pat'
 $stateFile = Join-Path $Repo 'config/lan-tls.json'
@@ -61,6 +63,8 @@ function Fail($m, $fix) { $script:fails++; Log "FAIL  $m" Red; if ($fix) { Log "
 function Warn($m) { Log "WARN  $m" Yellow }
 function Plan($m) { Log "WOULD $m" Cyan }
 function Did($m) { Log "DONE  $m" Green }
+# Any error that stops the script goes to the log too, so a failed 3 AM renewal shows why (not only "0x1").
+trap { Log "FAIL  stopped: $($_.Exception.Message)" Red; exit 1 }
 
 # ---------------- settings ----------------
 $dotenv = @{}
@@ -91,13 +95,16 @@ if ($oldHost) { Log "      moving from $oldHost (saved by the last -Apply) to $H
 
 # ---------------- prerequisites ----------------
 if (-not (Get-Command Get-Secret -ErrorAction SilentlyContinue)) { throw 'Microsoft.PowerShell.SecretManagement is not installed.' }
-$pa = Get-Module -ListAvailable Posh-ACME | Sort-Object Version -Descending | Select-Object -First 1
+$pa = Get-Module -ListAvailable Posh-ACME -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1
 if (-not $pa -or $pa.Version -lt $MinPoshAcme) {
     if ($Renew -or $CheckOnly) { throw "Posh-ACME $MinPoshAcme or later is needed (found $($pa.Version)). Run this once without -Renew/-CheckOnly." }
     Log "Installing Posh-ACME $MinPoshAcme or later for this user (PowerShell Gallery; existing Let's Encrypt state is kept)..."
     Install-Module Posh-ACME -Scope CurrentUser -Force -MinimumVersion $MinPoshAcme
 }
-Import-Module Posh-ACME -MinimumVersion $MinPoshAcme
+# Newest installed copy first: a copy in a OneDrive-synced Documents folder can be a cloud-only placeholder that
+# fails to load at 3 AM ("The cloud file provider is not running"), while one in Program Files always loads.
+$pa = Get-Module Posh-ACME -ListAvailable | Where-Object Version -ge $MinPoshAcme | Sort-Object Version -Descending | Select-Object -First 1
+if ($pa) { Import-Module $pa.Path } else { Import-Module Posh-ACME -MinimumVersion $MinPoshAcme }
 function VaultGet($name) { try { Get-Secret -Vault $Vault -Name $name -ErrorAction Stop } catch { $null } }
 function Plain($s) { if ($s -is [securestring]) { ConvertFrom-SecureString $s -AsPlainText } else { [string]$s } }
 function Sec($s) { if ($s -is [securestring]) { $s } else { ConvertTo-SecureString (Plain $s) -AsPlainText -Force } }
@@ -129,6 +136,13 @@ $cname = GdRecords 'CNAME' $record
 $dnsOk = $false
 if ($cname.Count) { Fail "$HostName is a CNAME to $($cname.data -join ', ') at GoDaddy; not touching it" 'delete that CNAME at GoDaddy yourself if this name is free for c360, or pick another -HostName' }
 elseif ($a.Count -and ($a.data -contains $Address) -and $a.Count -eq 1) { Pass "DNS: A $HostName -> $Address"; $dnsOk = $true }
+elseif ($a.Count -eq 1 -and $oldAddress -and $Address -ne $oldAddress -and ($a.data -contains $oldAddress)) {
+    # c360 moved to another Docker host: the record still points at the address saved by the last -Apply (this
+    # c360's own record), so it may follow the move. Any other address is left alone (below).
+    if ($Apply) { Gd PUT "/v1/domains/$zone/records/A/$record" @(@{ data = $Address; ttl = 600 }) | Out-Null; Did "DNS: moved A $HostName from $oldAddress to $Address (c360 moved host)"; $dnsOk = $true }
+    elseif ($Renew -or $CheckOnly) { Fail "DNS: $HostName still points to the old host $oldAddress" 'run -Apply on this host' }
+    else { Plan "move DNS A $HostName from $oldAddress (saved by the last -Apply) to $Address" }
+}
 elseif ($a.Count) { Fail "$HostName already points to $($a.data -join ', ') at GoDaddy; not changing it" 'change that A record at GoDaddy yourself, or pick another -HostName' }
 elseif ($Apply) { Gd PUT "/v1/domains/$zone/records/A/$record" @(@{ data = $Address; ttl = 600 }) | Out-Null; Did "DNS: A $HostName -> $Address (public DNS, LAN address)"; $dnsOk = $true }
 elseif ($Renew -or $CheckOnly) { Fail "DNS: A record $HostName missing" 'run -Apply' }
@@ -225,7 +239,8 @@ if ($oldHost -and -not $Renew) {
 if ($Apply) {
     $pwsh = (Get-Process -Id $PID).Path
     $arg = "-NoProfile -NonInteractive -File `"$(Join-Path $Repo 'tools\Invoke-C360LanTls.ps1')`" -Renew"
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
+    . (Join-Path $PSScriptRoot 'C360.TaskAction.ps1')   # conhost --headless: no console window on the desktop
+    $action = New-C360TaskAction -Execute $pwsh -Argument $arg -WorkingDirectory $Repo
     $trigger = New-ScheduledTaskTrigger -Daily -At '03:47'
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartWhenAvailable
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description "c360: renew the Let's Encrypt certificate c360 serves on the LAN ($HostName)" -Force | Out-Null
